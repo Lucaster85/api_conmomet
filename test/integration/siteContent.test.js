@@ -17,7 +17,23 @@ describe("GET /public/site", () => {
     const res = await request(app).get("/public/site");
 
     expect(res.status).toBe(200);
-    expect(res.body.data).toEqual({ blocks: [], services: [], clients: [], links: [] });
+    expect(res.body.data).toEqual({
+      blocks: [],
+      services: [],
+      clients: [],
+      links: [],
+      touched: { services: false, clients: false, contact_links: false, quick_links: false },
+    });
+  });
+
+  it("marca como tocadas las listas que alguna vez tuvieron filas, aunque estén todas desactivadas", async () => {
+    await service("Apagado", { is_active: false });
+    await link("Mail", { group: "quick", is_active: false });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.services).toEqual([]);
+    expect(res.body.data.touched).toEqual({ services: true, clients: false, contact_links: false, quick_links: true });
   });
 
   it("no devuelve servicios, clientes ni enlaces inactivos, y respeta el orden", async () => {

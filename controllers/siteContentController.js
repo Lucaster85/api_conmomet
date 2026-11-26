@@ -224,19 +224,27 @@ const serializeLink = (l) => ({
 const ORDER = [["display_order", "ASC"], ["id", "ASC"]];
 
 async function loadSite({ onlyActive }) {
-  const where = onlyActive ? { is_active: true } : {};
   const [blocks, services, clients, links] = await Promise.all([
     db.SiteBlockText.findAll({ order: [["block_type", "ASC"]] }),
-    db.SiteService.findAll({ where, order: ORDER }),
-    db.SiteClient.findAll({ where, order: ORDER }),
-    db.SiteLink.findAll({ where, order: ORDER }),
+    db.SiteService.findAll({ order: ORDER }),
+    db.SiteClient.findAll({ order: ORDER }),
+    db.SiteLink.findAll({ order: ORDER }),
   ]);
+  const visible = (rows) => (onlyActive ? rows.filter((r) => r.is_active) : rows);
   return {
     // Los bloques ocultos se devuelven con is_visible=false: el frontend necesita saberlo para sacarlos del menú.
     blocks: blocks.map(serializeBlock),
-    services: services.map(serializeService),
-    clients: clients.map(serializeClient),
-    links: links.map(serializeLink),
+    services: visible(services).map(serializeService),
+    clients: visible(clients).map(serializeClient),
+    links: visible(links).map(serializeLink),
+    // ¿Alguna vez se cargó algo, aunque hoy esté todo desactivado? El sitio usa la lista de la base solo si sí:
+    // sin filas manda el manifiesto, pero desactivar todo tiene que ocultar la sección, no volver al archivo.
+    touched: {
+      services: services.length > 0,
+      clients: clients.length > 0,
+      contact_links: links.some((l) => l.group === "contact"),
+      quick_links: links.some((l) => l.group === "quick"),
+    },
   };
 }
 
