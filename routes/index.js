@@ -37,6 +37,7 @@ const candidateController = require("../controllers/candidateController");
 const candidateInterviewController = require("../controllers/candidateInterviewController");
 const publicJobApplicationController = require("../controllers/publicJobApplicationController");
 const consentTextController = require("../controllers/consentTextController");
+const siteContentController = require("../controllers/siteContentController");
 const selfServiceController = require("../controllers/selfServiceController");
 const leaveRequestController = require("../controllers/leaveRequestController");
 const holidayController = require("../controllers/holidayController");
@@ -191,6 +192,9 @@ router.delete("/providers/:id", verifyToken, authPermission, providerController.
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 5 } });
 
 router.get("/public/media/type/:type", mediaController.getByType);
+// Contenido editable de la landing (FLOWS.md §86): solo lectura, sin auth ni rate limit — mismo criterio que la
+// anterior. El rate limit y el honeypot de middlewares/publicForm.js son para las públicas que ESCRIBEN.
+router.get("/public/site", siteContentController.publicGet);
 
 router.get("/media", verifyToken, authPermission, mediaController.getAll);
 router.get("/media/type/:type", verifyToken, authPermission, mediaController.getByType);
@@ -657,6 +661,21 @@ router.put("/system-settings", verifyToken, authPermission, systemSettingControl
 // authPermission derivaría `system_settings_read`/`_write`, que no existen.
 router.get("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.list);
 router.post("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.create);
+
+/* SITIO PÚBLICO (FLOWS.md §86) — contenido editable de la landing: textos de bloques, servicios, clientes y enlaces.
+   Va bajo /system-settings/* y con requirePermission("system_settings_update") explícito, incluso en el GET (mismo
+   criterio que privacy-texts): no hace falta un permiso nuevo. Los /reorder se registran ANTES de /:id, si no Express
+   matchea :id = "reorder". La lectura pública (GET /public/site) está más arriba, junto a /public/media. */
+const SITE_PERMISSION = "system_settings_update";
+router.get("/system-settings/site", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.getAll);
+router.put("/system-settings/site/blocks/:type", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.updateBlock);
+for (const resource of ["services", "clients", "links"]) {
+  const handlers = siteContentController[resource];
+  router.put(`/system-settings/site/${resource}/reorder`, verifyToken, requirePermission(SITE_PERMISSION), handlers.reorder);
+  router.post(`/system-settings/site/${resource}`, verifyToken, requirePermission(SITE_PERMISSION), handlers.create);
+  router.put(`/system-settings/site/${resource}/:id`, verifyToken, requirePermission(SITE_PERMISSION), handlers.update);
+  router.delete(`/system-settings/site/${resource}/:id`, verifyToken, requirePermission(SITE_PERMISSION), handlers.destroy);
+}
 // GET sin authPermission, mismo motivo: precarga la cotización de entrega al otorgar/aprobar un
 // préstamo en USD desde el form de préstamos.
 router.get("/exchange-rates/current", verifyToken, exchangeRateController.getCurrent);
