@@ -1,0 +1,359 @@
+"use strict";
+// Contenido editable del sitio público (ver FLOWS.md §86): textos de bloques, servicios, clientes y enlaces.
+// GET /public/site es público y de solo lectura; el ABM vive bajo /system-settings/site y lo gobierna
+// system_settings_update (sin permiso nuevo).
+const db = require("../../models");
+const { createActor, as, request, app } = require("../helpers/auth");
+
+const ADMIN = ["system_settings_update"];
+
+const service = (title, extra = {}) => db.SiteService.create({ title, icon: "crane", bullets: [], ...extra });
+const client = (name, extra = {}) => db.SiteClient.create({ name, short_name: name.slice(0, 3).toUpperCase(), ...extra });
+const link = (label, extra = {}) =>
+  db.SiteLink.create({ group: "contact", kind: "email", label, value: "a@b.com", icon: "mail", ...extra });
+
+describe("GET /public/site", () => {
+  it("responde sin token con las cuatro listas vacías si nunca se tocó nada", async () => {
+    const res = await request(app).get("/public/site");
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ blocks: [], services: [], clients: [], links: [] });
+  });
+
+  it("no devuelve servicios, clientes ni enlaces inactivos, y respeta el orden", async () => {
+    await service("Segundo", { display_order: 2 });
+    await service("Primero", { display_order: 1 });
+    await service("Apagado", { is_active: false });
+    await client("Oculto", { is_active: false });
+    await link("Viejo", { is_active: false });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.services.map((s) => s.title)).toEqual(["Primero", "Segundo"]);
+    expect(res.body.data.clients).toEqual([]);
+    expect(res.body.data.links).toEqual([]);
+  });
+
+  it("devuelve los bloques ocultos con is_visible=false para que el sitio los saque del menú", async () => {
+    await db.SiteBlockText.create({ block_type: "clients", content: {}, is_visible: false });
+    await db.SiteBlockText.create({ block_type: "about", content: { title: "Quiénes" } });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.blocks).toEqual([
+      { block_type: "about", content: { title: "Quiénes" }, is_visible: true },
+      { block_type: "clients", content: {}, is_visible: false },
+    ]);
+  });
+
+  it("no expone timestamps ni borrados lógicos", async () => {
+    const s = await service("Borrado");
+    await s.destroy();
+    await service("Vivo");
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.services).toHaveLength(1);
+    expect(Object.keys(res.body.data.services[0]).sort()).toEqual(
+      ["bullets", "display_order", "icon", "id", "is_active", "text", "title"]
+    );
+  });
+});
+
+// Los mismos tres casos de permisos en todos los endpoints privados: con el permiso exacto, sin él y con
+// admin_granted. El body de cada uno es válido para que un 400 no tape el resultado del permiso.
+describe("permisos del ABM del sitio", () => {
+  const cases = [
+    ["GET", "/system-settings/site", undefined],
+    ["PUT", "/system-settings/site/blocks/about", { content: { title: "X" } }],
+    ["POST", "/system-settings/site/services", { title: "S", icon: "crane" }],
+    ["PUT", "/system-settings/site/services/reorder", { orderedIds: [1] }],
+    ["POST", "/system-settings/site/clients", { name: "Bunge" }],
+    ["PUT", "/system-settings/site/clients/reorder", { orderedIds: [1] }],
+    ["POST", "/system-settings/site/links", { group: "contact", kind: "email", label: "Mail", value: "a@b.com", icon: "mail" }],
+    ["PUT", "/system-settings/site/links/reorder", { orderedIds: [1] }],
+  ];
+
+  it.each(cases)("%s %s: pasa con system_settings_update", async (method, url, body) => {
+    const actor = await createActor({ permissions: ADMIN });
+    const res = await as(actor)[method.toLowerCase()](url).send(body);
+    expect(res.status).toBeLessThan(300);
+  });
+
+  it.each(cases)("%s %s: devuelve 401 sin el permiso", async (method, url, body) => {
+    const actor = await createActor({ permissions: ["users_read"] });
+    const res = await as(actor)[method.toLowerCase()](url).send(body);
+    expect(res.status).toBe(401);
+  });
+
+  it.each(cases)("%s %s: deja pasar a admin_granted", async (method, url, body) => {
+    const admin = await createActor({ role: "admin" });
+    const res = await as(admin)[method.toLowerCase()](url).send(body);
+    expect(res.status).toBeLessThan(300);
+  });
+
+  it("devuelve 401 sin token ni siquiera en el GET", async () => {
+    expect((await request(app).get("/system-settings/site")).status).toBe(401);
+  });
+
+  it("DELETE de cada lista exige el permiso", async () => {
+    const without = await createActor({ permissions: ["users_read"] });
+    const allowed = await createActor({ permissions: ADMIN });
+    const s = await service("A borrar");
+
+    expect((await as(without).delete(`/system-settings/site/services/${s.id}`)).status).toBe(401);
+    expect((await as(allowed).delete(`/system-settings/site/services/${s.id}`)).status).toBe(200);
+  });
+});
+
+describe("GET /system-settings/site", () => {
+  it("incluye lo inactivo, a diferencia de la lectura pública", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await service("Activo");
+    await service("Inactivo", { is_active: false });
+
+    const res = await as(actor).get("/system-settings/site");
+
+    expect(res.body.data.services.map((s) => [s.title, s.is_active])).toEqual([["Activo", true], ["Inactivo", false]]);
+  });
+});
+
+describe("PUT /system-settings/site/blocks/:type", () => {
+  it("crea el texto del bloque y se lee en la ruta pública", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await as(actor)
+      .put("/system-settings/site/blocks/hero")
+      .send({ content: { subtitle: "Nuevo subtítulo", primaryCta: "Escribinos" } });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual({ block_type: "hero", content: { subtitle: "Nuevo subtítulo", primaryCta: "Escribinos" }, is_visible: true });
+    const pub = await request(app).get("/public/site");
+    expect(pub.body.data.blocks[0].content.subtitle).toBe("Nuevo subtítulo");
+  });
+
+  it("descarta campos que no son del bloque y los textos vacíos (vuelven al manifiesto)", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await as(actor)
+      .put("/system-settings/site/blocks/works")
+      .send({ content: { title: "  Obras  ", empty: "   ", image: "hack.jpg", paragraphs: ["x"] } });
+
+    expect(res.body.data.content).toEqual({ title: "Obras" });
+  });
+
+  it("reemplaza el contenido anterior entero y conserva una sola fila por bloque", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await as(actor).put("/system-settings/site/blocks/about").send({ content: { title: "Uno", banner: "Banner" } });
+
+    await as(actor).put("/system-settings/site/blocks/about").send({ content: { title: "Dos" } });
+
+    const rows = await db.SiteBlockText.findAll({ where: { block_type: "about" } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].content).toEqual({ title: "Dos" });
+  });
+
+  it("acepta solo cambiar is_visible sin tocar el contenido", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await as(actor).put("/system-settings/site/blocks/clients").send({ content: { title: "Clientes" } });
+
+    const res = await as(actor).put("/system-settings/site/blocks/clients").send({ is_visible: false });
+
+    expect(res.body.data).toEqual({ block_type: "clients", content: { title: "Clientes" }, is_visible: false });
+  });
+
+  it("guarda la lista de párrafos del bloque 'about' sin elementos vacíos", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await as(actor).put("/system-settings/site/blocks/about").send({ content: { paragraphs: ["Uno", " ", "Dos"] } });
+
+    expect(res.body.data.content.paragraphs).toEqual(["Uno", "Dos"]);
+  });
+
+  it("rechaza un tipo de bloque desconocido, contenido que no es objeto y textos demasiado largos", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).put("/system-settings/site/blocks/popup").send({ content: {} })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/blocks/hero").send({ content: "texto" })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/blocks/hero").send({ content: { subtitle: 42 } })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/blocks/hero").send({ content: { subtitle: "x".repeat(1001) } })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/blocks/hero").send({ is_visible: "si" })).status).toBe(400);
+  });
+});
+
+describe("servicios", () => {
+  it("crea un servicio al final de la lista, con sus puntos limpios", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const first = await as(actor).post("/system-settings/site/services").send({ title: "Grúas", icon: "crane", bullets: ["8 tn", " ", "20 tn"] });
+    const second = await as(actor).post("/system-settings/site/services").send({ title: "Soldadura", icon: "weld", text: "De precisión" });
+
+    expect(first.status).toBe(201);
+    expect(first.body.data).toMatchObject({ title: "Grúas", bullets: ["8 tn", "20 tn"], display_order: 0, is_active: true });
+    expect(second.body.data).toMatchObject({ text: "De precisión", display_order: 1 });
+  });
+
+  it("rechaza un servicio sin título o con un ícono que no existe", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const noTitle = await as(actor).post("/system-settings/site/services").send({ icon: "crane" });
+    const badIcon = await as(actor).post("/system-settings/site/services").send({ title: "X", icon: "../../etc" });
+
+    expect(noTitle.status).toBe(400);
+    expect(noTitle.body.error).toMatch(/título/);
+    expect(badIcon.status).toBe(400);
+    expect(badIcon.body.error).toMatch(/ícono/);
+  });
+
+  it("edita, desactiva y elimina", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Viejo");
+
+    const edited = await as(actor).put(`/system-settings/site/services/${s.id}`).send({ title: "Nuevo", is_active: false });
+    expect(edited.body.data).toMatchObject({ title: "Nuevo", is_active: false, icon: "crane" });
+
+    expect((await as(actor).delete(`/system-settings/site/services/${s.id}`)).status).toBe(200);
+    expect(await db.SiteService.count()).toBe(0);
+    expect((await as(actor).put(`/system-settings/site/services/${s.id}`).send({ title: "X" })).status).toBe(404);
+  });
+
+  it("reordena escribiendo el índice del array (y /reorder no se confunde con :id)", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const a = await service("A", { display_order: 0 });
+    const b = await service("B", { display_order: 1 });
+    const c = await service("C", { display_order: 2 });
+
+    const res = await as(actor).put("/system-settings/site/services/reorder").send({ orderedIds: [c.id, a.id, b.id] });
+
+    expect(res.status).toBe(200);
+    const list = await as(actor).get("/system-settings/site");
+    expect(list.body.data.services.map((s) => s.title)).toEqual(["C", "A", "B"]);
+  });
+
+  it("rechaza un reorden vacío o con ids que no son enteros", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).put("/system-settings/site/services/reorder").send({ orderedIds: [] })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/services/reorder").send({ orderedIds: ["1; DROP"] })).status).toBe(400);
+  });
+});
+
+describe("clientes", () => {
+  it("arma la sigla del nombre si no viene y la guarda en mayúsculas", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await as(actor).post("/system-settings/site/clients").send({ name: "Renova" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data).toMatchObject({ name: "Renova", short_name: "REN", logo_file: null });
+  });
+
+  it("acepta un logo de la carpeta de marca y rechaza nombres con rutas", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const ok = await as(actor).post("/system-settings/site/clients").send({ name: "Bunge", short_name: "bun", logo_file: "bunge.png" });
+    const bad = await as(actor).post("/system-settings/site/clients").send({ name: "Mal", logo_file: "../../x.png" });
+
+    expect(ok.body.data).toMatchObject({ short_name: "BUN", logo_file: "bunge.png" });
+    expect(bad.status).toBe(400);
+  });
+
+  it("rechaza un cliente sin nombre o con una sigla de más de 8 caracteres", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).post("/system-settings/site/clients").send({ name: " " })).status).toBe(400);
+    expect((await as(actor).post("/system-settings/site/clients").send({ name: "X", short_name: "DEMASIADO LARGA" })).status).toBe(400);
+  });
+
+  it("quitar el logo (vacío) lo deja en null", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const c = await client("Bunge", { logo_file: "bunge.png" });
+
+    const res = await as(actor).put(`/system-settings/site/clients/${c.id}`).send({ logo_file: "" });
+
+    expect(res.body.data.logo_file).toBeNull();
+  });
+});
+
+describe("enlaces", () => {
+  const post = (actor, body) => as(actor).post("/system-settings/site/links").send(body);
+  const base = { group: "contact", icon: "phone" };
+
+  it("guarda el teléfono solo con dígitos aunque se escriba con espacios y paréntesis", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await post(actor, { ...base, kind: "phone", label: "Cotizaciones", value: "+54 (2262) 67-9570" });
+
+    expect(res.status).toBe(201);
+    expect(res.body.data.value).toBe("+542262679570");
+  });
+
+  it("rechaza un javascript: o un http:// en un enlace de tipo url", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const url = (value) => post(actor, { ...base, icon: "instagram", kind: "url", label: "Red", value });
+
+    expect((await url("javascript:alert(1)")).status).toBe(400);
+    expect((await url("http://insegura.com")).status).toBe(400);
+    expect((await url("no es una url")).status).toBe(400);
+    expect((await url("https://www.instagram.com/conmomet")).status).toBe(201);
+  });
+
+  it("valida el valor según el tipo: email, teléfono y ruta interna", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const badEmail = await post(actor, { ...base, icon: "mail", kind: "email", label: "Mail", value: "sin-arroba" });
+    const badPhone = await post(actor, { ...base, kind: "whatsapp", label: "WA", value: "llamame" });
+    const badInternal = await post(actor, { ...base, icon: "briefcase", kind: "internal", label: "Empleo", value: "//evil.com" });
+    const goodInternal = await post(actor, { ...base, group: "quick", icon: "briefcase", kind: "internal", label: "Empleo", value: "/trabaja-con-nosotros" });
+
+    expect(badEmail.status).toBe(400);
+    expect(badEmail.body.error).toMatch(/email/i);
+    expect(badPhone.status).toBe(400);
+    expect(badInternal.status).toBe(400);
+    expect(goodInternal.status).toBe(201);
+  });
+
+  it("acepta una dirección con cualquier texto", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    const res = await post(actor, { ...base, icon: "pin", kind: "address", label: "Oficina", value: "578 N°1682, Quequén" });
+
+    expect(res.status).toBe(201);
+  });
+
+  it("rechaza grupo, tipo o ícono inexistentes", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const ok = { group: "contact", kind: "email", label: "Mail", value: "a@b.com", icon: "mail" };
+
+    expect((await post(actor, { ...ok, group: "footer" })).status).toBe(400);
+    expect((await post(actor, { ...ok, kind: "fax" })).status).toBe(400);
+    expect((await post(actor, { ...ok, icon: "skull" })).status).toBe(400);
+  });
+
+  it("al cambiar el tipo revalida el valor que ya tenía", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const l = await link("Mail", { value: "a@b.com" });
+
+    const res = await as(actor).put(`/system-settings/site/links/${l.id}`).send({ kind: "phone" });
+
+    expect(res.status).toBe(400);
+    expect((await l.reload()).kind).toBe("email");
+  });
+
+  it("edita solo el valor sin tener que reenviar todo", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const l = await link("Mail", { value: "a@b.com" });
+
+    const res = await as(actor).put(`/system-settings/site/links/${l.id}`).send({ value: "nuevo@b.com" });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ kind: "email", value: "nuevo@b.com", label: "Mail" });
+  });
+
+  it("devuelve 404 al editar o borrar un enlace que no existe", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).put("/system-settings/site/links/999").send({ label: "X" })).status).toBe(404);
+    expect((await as(actor).delete("/system-settings/site/links/999")).status).toBe(404);
+  });
+});
