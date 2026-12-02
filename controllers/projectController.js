@@ -8,6 +8,39 @@ const { enrichLaborLines } = require("../helpers/laborUnits");
 const { getCurrentAdditionalBudget, syncAdditionalBudget } = require("../services/additionalBudgetService");
 const { sumConsumedHoursByType, buildHourBuckets } = require("../services/projectHoursService");
 
+/**
+ * PC del cliente de cada proyecto (FLOWS.md §87): `{ id, number, client_quote_number }` por project_id,
+ * en una sola query para todo el listado. No se gatea por budgets_read: el N° de cotización no es un
+ * precio, es lo que se usa en obra para hablar con el cliente.
+ *
+ * Si un proyecto tiene más de un presupuesto con PC se toma el más reciente no rechazado (y si todos
+ * están rechazados, el más reciente). "Vincular a un proyecto existente" carga project_id desde el alta
+ * del presupuesto (budgetController#create), así que alcanza con project_id. Un adicional no tiene PC.
+ */
+async function quoteRequestsByProjectId(projectIds) {
+  const result = new Map();
+  if (projectIds.length === 0) return result;
+  const budgets = await db.Budget.findAll({
+    where: { project_id: { [Op.in]: projectIds }, quote_request_id: { [Op.ne]: null } },
+    attributes: ["id", "project_id", "status"],
+    include: [{ model: db.QuoteRequest, as: "quoteRequest", attributes: ["id", "number", "client_quote_number"], required: true }],
+    order: [["id", "DESC"]],
+  });
+  const fallback = new Map();
+  for (const b of budgets) {
+    const qr = { id: b.quoteRequest.id, number: b.quoteRequest.number, client_quote_number: b.quoteRequest.client_quote_number };
+    if (b.status === "rejected") {
+      if (!fallback.has(b.project_id)) fallback.set(b.project_id, qr);
+    } else if (!result.has(b.project_id)) {
+      result.set(b.project_id, qr);
+    }
+  }
+  for (const [projectId, qr] of fallback) {
+    if (!result.has(projectId)) result.set(projectId, qr);
+  }
+  return result;
+}
+
 module.exports = {
   getAll: async (req, res) => {
     try {
@@ -18,7 +51,19 @@ module.exports = {
       if (plant_id) where.plant_id = plant_id;
       if (status) where.status = status;
       else if (include_closed !== "true") where.status = { [Op.notIn]: ["completed", "cancelled"] };
-      if (q) where[Op.or] = [{ code: { [Op.like]: `%${q}%` } }, { name: { [Op.like]: `%${q}%` } }];
+      if (q) {
+        // Además de código/nombre, el N° de cotización de la PC y el N° Pres. Cliente (§79) de sus
+        // presupuestos: las OC del cliente vienen con esos números. Subconsulta y no `$budget.…$` a
+        // propósito: filtrar por el include recortaría datos de la respuesta.
+        const like = db.sequelize.escape(`%${q}%`);
+        where[Op.or] = [
+          { code: { [Op.like]: `%${q}%` } },
+          { name: { [Op.like]: `%${q}%` } },
+          { id: { [Op.in]: db.sequelize.literal(
+            `(SELECT b.project_id FROM Budgets b LEFT JOIN QuoteRequests qr ON qr.id = b.quote_request_id AND qr.deleted_at IS NULL WHERE b.deleted_at IS NULL AND b.project_id IS NOT NULL AND (qr.client_quote_number LIKE ${like} OR b.client_budget_number LIKE ${like}))`
+          ) } },
+        ];
+      }
       if (include_children !== "true") where.parent_id = null;
       // Sin el filtro el comportamiento no cambia (los selectores de carga de horas, OCAs y
       // asignaciones siguen viendo los adicionales sueltos). El listado de Proyectos pide
@@ -81,8 +126,11 @@ module.exports = {
         }
       }
 
+      const quoteRequestsMap = await quoteRequestsByProjectId(projects.filter((p) => !p.is_additional).map((p) => p.id));
+
       const result = projects.map((p) => {
         const pData = p.toJSON();
+        pData.quote_request = quoteRequestsMap.get(p.id) || null;
         const own = hourBucketsMap.get(p.id) || { budgeted_hours_total: 0, consumed_hours_total: 0 };
         const childrenTotals = (p.subprojects || []).reduce((acc, sp) => {
           const spTotals = hourBucketsMap.get(sp.id) || { budgeted_hours_total: 0, consumed_hours_total: 0 };
@@ -172,6 +220,11 @@ module.exports = {
         consumedCostLabor += rate * (reg + ot50 * 1.5 + ot100 * 2);
       }
       pData.consumed_cost_labor = consumedCostLabor;
+
+      // N° de cotización del cliente: fuera del gate de budgets_read (ver quoteRequestsByProjectId).
+      pData.quote_request = project.is_additional
+        ? null
+        : ((await quoteRequestsByProjectId([project.id])).get(project.id) || null);
 
       // Presupuesto vinculado: solo si el usuario tiene permiso budgets_read
       if (userHasPermission(req.user, "budgets_read")) {

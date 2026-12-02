@@ -18,6 +18,8 @@ const ALERT_TYPES = [
   "loan_change",
   "termination_agreement",
   "additional_pending_budget",
+  // Adicionales en curso de los que sos responsable; revisión = id del último evento de asignación (flujo 88).
+  "additional_assigned",
   "budget_awaiting_response",
   "contact_inquiry",
   "candidate_application",

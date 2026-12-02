@@ -28,8 +28,10 @@ module.exports = () => {
       Project.hasMany(models.WorkDayLog, { foreignKey: "project_id", as: "workDayLogs" });
       Project.hasMany(models.ProjectHourBudget, { foreignKey: "project_id", as: "hourBudgets" });
       Project.hasMany(models.ProjectLogEntry, { foreignKey: "project_id", as: "logEntries" });
-      // Adicionales: gerencia a la que se le pidió cerrar el presupuesto al notificar la
-      // finalización, y quién la notificó (ver FLOWS.md §50).
+      // Adicionales: responsables ACTUALES del adicional (FLOWS.md §88). Se cargan al asignarlo
+      // (alta o PUT /additionals/:id/assign) y al notificar la finalización (§50, ahí es gerencia
+      // que tiene que cerrar el presupuesto). Se reemplaza completo en cada movimiento; el ida y
+      // vuelta queda en assignmentLogs. finishNotifiedBy: quién notificó la finalización.
       Project.belongsToMany(models.User, {
         through: "AdditionalBudgetAssignees",
         foreignKey: "project_id",
@@ -37,6 +39,7 @@ module.exports = () => {
         as: "budgetAssignees",
       });
       Project.belongsTo(models.User, { foreignKey: "finish_notified_by", as: "finishNotifiedBy" });
+      Project.hasMany(models.AdditionalAssignmentLog, { foreignKey: "project_id", as: "assignmentLogs" });
     }
   }
   Project.init({
