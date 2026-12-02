@@ -182,6 +182,134 @@ describe("PUT /employee-terminations/:id/confirm", () => {
     const admin = await createActor({ role: "admin" });
     expect((await as(admin).put(`/employee-terminations/${termination.id}/confirm`)).status).toBe(200);
   });
+
+  it("con discard_draft_entries y payroll_write absorbe el borrador: entry eliminada, cuota revertida, adelanto desvinculado", async () => {
+    const employee = await createEmployee();
+    const period = await db.PayPeriod.create({
+      start_date: "2026-10-01", end_date: "2026-10-15", type: "first_half", month: 10, year: 2026,
+    });
+    const entry = await db.PayrollEntry.create({
+      employee_id: employee.id, pay_period_id: period.id, status: "draft", gross_amount: 50000, net_amount: 40000,
+    });
+    const loan = await db.Loan.create({
+      employee_id: employee.id, plan_type: "fixed_installments", currency: "ARS", amount: 100000,
+      num_installments: 4, monthly_interest_percent: 0, installment_frequency: "biweekly",
+      remaining_balance: 70000, start_date: "2026-01-10", status: "active",
+    });
+    const installment = await db.LoanInstallment.create({
+      loan_id: loan.id, installment_number: 3, due_year: 2026, due_month: 10, due_period_type: "first_half",
+      principal_amount: 10000, interest_amount: 500, total_amount: 10500, remaining_principal_after: 60000,
+      status: "deducted", payroll_entry_id: entry.id, deducted_at: "2026-10-15",
+    });
+    const advance = await db.SalaryAdvance.create({
+      employee_id: employee.id, pay_period_id: period.id, amount: 5000, date: "2026-10-05",
+      payment_method: "efectivo", status: "approved", paid_at: new Date(),
+    });
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_confirm", "payroll_write"] });
+
+    const res = await as(actor).put(`/employee-terminations/${termination.id}/confirm`).send({ discard_draft_entries: true });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.status).toBe("confirmed");
+    await expect(db.PayrollEntry.findByPk(entry.id)).resolves.toBeNull();
+    await installment.reload();
+    expect(installment.status).toBe("scheduled");
+    expect(installment.payroll_entry_id).toBeNull();
+    await loan.reload();
+    expect(Number(loan.remaining_balance)).toBe(80000);
+    await advance.reload();
+    expect(advance.pay_period_id).toBeNull();
+  });
+
+  it("con discard_draft_entries pero sin payroll_write responde 400 y no confirma", async () => {
+    const employee = await createEmployee();
+    const period = await db.PayPeriod.create({
+      start_date: "2026-10-01", end_date: "2026-10-15", type: "first_half", month: 10, year: 2026,
+    });
+    await db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status: "draft" });
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_confirm"] });
+
+    const res = await as(actor).put(`/employee-terminations/${termination.id}/confirm`).send({ discard_draft_entries: true });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/permiso de liquidaciones/);
+    const termReloaded = await db.EmployeeTermination.findByPk(termination.id);
+    expect(termReloaded.status).toBe("draft");
+  });
+
+  it("absorbe el borrador también cuando su quincena ya está cerrada (caso real de producción)", async () => {
+    const employee = await createEmployee();
+    const period = await db.PayPeriod.create({
+      start_date: "2026-10-01", end_date: "2026-10-15", type: "first_half", month: 10, year: 2026, status: "closed",
+    });
+    const entry = await db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status: "draft" });
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_confirm", "payroll_write"] });
+
+    const res = await as(actor).put(`/employee-terminations/${termination.id}/confirm`).send({ discard_draft_entries: true });
+
+    expect(res.status).toBe(200);
+    await expect(db.PayrollEntry.findByPk(entry.id)).resolves.toBeNull();
+  });
+});
+
+describe("GET /employee-terminations/:id — draft_entries_to_discard", () => {
+  it("lista el borrador bloqueante con su quincena y permite distinguir si se puede borrar desde Liquidaciones", async () => {
+    const employee = await createEmployee();
+    const period = await db.PayPeriod.create({
+      start_date: "2026-10-01", end_date: "2026-10-15", type: "first_half", month: 10, year: 2026, status: "closed",
+    });
+    const entry = await db.PayrollEntry.create({
+      employee_id: employee.id, pay_period_id: period.id, status: "draft", gross_amount: 1000, net_amount: 900,
+    });
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_read"] });
+
+    const res = await as(actor).get(`/employee-terminations/${termination.id}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.draft_entries_to_discard).toEqual([
+      expect.objectContaining({ entry_id: entry.id, pay_period_id: period.id, period_status: "closed", gross_amount: null, net_amount: null }),
+    ]);
+  });
+
+  it("con employee_salaries_read suma los montos del borrador", async () => {
+    const employee = await createEmployee();
+    const period = await db.PayPeriod.create({
+      start_date: "2026-10-01", end_date: "2026-10-15", type: "first_half", month: 10, year: 2026,
+    });
+    await db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status: "draft", gross_amount: 1000, net_amount: 900 });
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_read", "employee_salaries_read"] });
+
+    const res = await as(actor).get(`/employee-terminations/${termination.id}`);
+
+    expect(res.body.data.draft_entries_to_discard[0]).toMatchObject({ gross_amount: "1000.00", net_amount: "900.00" });
+  });
+});
+
+describe("GET /employee-terminations/pending-confirm-alerts", () => {
+  it("lista un egreso en borrador vencido y no el de fecha futura", async () => {
+    const vencido = await createDraft(await createEmployee());
+    await createDraft(await createEmployee(), { termination_date: "2099-01-31" });
+    const actor = await createActor({ permissions: ["employee_terminations_read"] });
+
+    const res = await as(actor).get("/employee-terminations/pending-confirm-alerts");
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.map((a) => a.id)).toEqual([vencido.id]);
+    expect(res.body.data[0]).toMatchObject({ termination_date: PAST });
+    expect(res.body.data[0].days_overdue).toBeGreaterThanOrEqual(0);
+  });
+
+  it("exige employee_terminations_read", async () => {
+    await createDraft(await createEmployee());
+    const sinPermiso = await createActor({ permissions: [] });
+
+    expect((await as(sinPermiso).get("/employee-terminations/pending-confirm-alerts")).status).toBe(401);
+  });
 });
 
 describe("PUT /employee-terminations/:id/cancel", () => {
