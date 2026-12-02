@@ -230,4 +230,26 @@ module.exports = {
       return sendServerError(res, error);
     }
   },
+
+  // GET /lookup/additional-assignees — quien puede ser responsable de un adicional (additionals_update o
+  // admin_granted, FLOWS.md §88). Combo de "Asignar" en Adicionales, sin requerir users_read. Mismo
+  // patrón que budget-managers: filtrado en el servidor, solo id y nombre.
+  additionalAssignees: async (req, res) => {
+    try {
+      const users = await db.User.findAll({
+        attributes: ["id", "name", "lastname"],
+        include: [
+          { model: db.Role, as: "role", attributes: ["id"], include: [{ model: db.Permission, as: "permissions", attributes: ["name"], through: { attributes: [] } }] },
+          { model: db.Permission, as: "permissions", attributes: ["name"], through: { attributes: [] } },
+        ],
+        order: [["name", "ASC"], ["lastname", "ASC"]],
+      });
+      const data = users
+        .filter((u) => userHasPermission(u, "additionals_update"))
+        .map((u) => ({ id: u.id, name: u.name, lastname: u.lastname }));
+      return res.status(200).json({ data });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
 };

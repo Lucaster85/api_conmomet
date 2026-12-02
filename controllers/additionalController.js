@@ -1,7 +1,7 @@
 const { sendServerError } = require("../helpers/httpErrors");
 const { Op } = require("sequelize");
 const db = require("../models");
-const { userHasPermission, notify } = require("../helpers");
+const { userHasPermission } = require("../helpers");
 const { recordAudit } = require("../services/auditLogService");
 const { diffLines, isEmptyDiff } = require("../helpers/budgetAuditDiff");
 const { describeMaterialLine } = require("../helpers/budgetAuditDescribe");
@@ -10,6 +10,9 @@ const { generateAdditionalCode, buildRubroHoursBreakdown, replaceProjectHourBudg
 const { generateBudgetNumber, duplicateBudget } = require("../services/budgetFactory");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
 const { pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget } = require("../services/additionalBudgetService");
+const {
+  parseAssigneeIds, parseComment, validateAssignees, recordAssignment, notifyAssignment,
+} = require("../services/additionalAssignmentService");
 
 /**
  * Módulo Adicionales (/additionals): un adicional es un proyecto urgente (Project.is_additional)
@@ -112,10 +115,30 @@ async function loadMaterialItems(budgetId, user) {
   });
 }
 
-// assignee_ids llega como array JSON; se normaliza a enteros únicos y se descarta todo lo demás.
-function parseAssigneeIds(raw) {
-  if (!Array.isArray(raw)) return [];
-  return [...new Set(raw.map((id) => parseInt(id, 10)).filter((id) => Number.isInteger(id)))];
+const ASSIGN_PERMISSION_ERROR = "Solo se puede asignar a personas que puedan editar adicionales.";
+const FINISH_PERMISSION_ERROR = "Solo se puede asignar a personas de gerencia (con permiso para enviar presupuestos).";
+const toUserRef = (u) => (u ? { id: u.id, name: u.name, lastname: u.lastname } : null);
+
+/**
+ * Último evento de asignación (assigned/reassigned) de cada adicional, en UNA query para todo el
+ * listado: es la `revision` de la tarjeta "Adicionales asignados a vos" del tablero (FLOWS.md §88).
+ */
+async function lastAssignmentsByProjectId(projectIds) {
+  const result = new Map();
+  if (projectIds.length === 0) return result;
+  const ids = projectIds.map((id) => Number(id)).filter(Number.isInteger).join(",");
+  const logs = await db.AdditionalAssignmentLog.findAll({
+    where: {
+      id: { [Op.in]: db.sequelize.literal(
+        `(SELECT MAX(l.id) FROM AdditionalAssignmentLogs l WHERE l.event IN ('assigned', 'reassigned') AND l.project_id IN (${ids}) GROUP BY l.project_id)`
+      ) },
+    },
+    include: [{ model: db.User, as: "changedByUser", attributes: ["id", "name", "lastname"] }],
+  });
+  for (const log of logs) {
+    result.set(log.project_id, { id: log.id, at: log.changed_at, event: log.event, comment: log.comment, from: toUserRef(log.changedByUser) });
+  }
+  return result;
 }
 
 const sumHours = (typeMap) => (typeMap ? Array.from(typeMap.values()).reduce((sum, h) => sum + h, 0) : 0);
@@ -158,7 +181,7 @@ async function respondWithDetail(res, status, id, user) {
 module.exports = {
   getAll: async (req, res) => {
     try {
-      const { client_id, status, has_parent, q, pending_budget_for_me, include_closed } = req.query;
+      const { client_id, status, has_parent, q, pending_budget_for_me, assigned_to_me, include_closed } = req.query;
       const where = { is_additional: true };
       if (client_id) where.client_id = client_id;
       if (status) where.status = status;
@@ -173,6 +196,7 @@ module.exports = {
       const projects = await db.Project.findAll({ where, include: projectInclude, order: [["created_at", "DESC"]] });
       // Una sola query de horas para todo el listado (sin N+1).
       const hoursMap = await sumConsumedHoursByType(projects.map((p) => p.id));
+      const lastAssignments = await lastAssignmentsByProjectId(projects.map((p) => p.id));
 
       let data = projects.map((project) => {
         const row = project.toJSON();
@@ -180,6 +204,7 @@ module.exports = {
         delete row.budgets;
         row.current_budget = budgetSummary(pickCurrentBudget(budgets));
         row.consumed_hours_own = sumHours(hoursMap.get(project.id));
+        row.last_assignment = lastAssignments.get(project.id) || null;
         return row;
       });
 
@@ -190,6 +215,12 @@ module.exports = {
         data = data.filter((row) => row.status === "completed"
           && (row.budgetAssignees || []).some((u) => u.id === req.user.id)
           && row.current_budget?.status === "draft");
+      }
+      // Tarjeta "Adicionales asignados a vos" y filtro "Asignados a mí" (FLOWS.md §88): en curso y el
+      // usuario es responsable. En memoria, para no recortar el array de responsables.
+      if (assigned_to_me === "true") {
+        data = data.filter((row) => ["draft", "active", "paused"].includes(row.status)
+          && (row.budgetAssignees || []).some((u) => u.id === req.user.id));
       }
       return res.status(200).json({ data });
     } catch (error) {
@@ -254,6 +285,20 @@ module.exports = {
     if (!parent_id && !client_id) return res.status(400).json({ error: "El cliente es obligatorio." });
     if (currency && !["ARS", "USD"].includes(currency)) return res.status(400).json({ error: "La moneda debe ser ARS o USD." });
 
+    // Asignación opcional al crear (FLOWS.md §88): mismo evento `assigned` que PUT /:id/assign, dentro
+    // de la transacción del alta.
+    const assigneeIds = parseAssigneeIds(req.body.assignee_ids);
+    // El alta pide additionals_write; asignar, additionals_update (el mismo que PUT /:id/assign).
+    if (assigneeIds.length > 0 && !userHasPermission(req.user, "additionals_update")) {
+      return res.status(403).json({ error: "No tenés permiso para asignar adicionales." });
+    }
+    let assignmentComment;
+    try {
+      assignmentComment = parseComment(req.body.assignment_comment);
+    } catch (error) {
+      return res.status(error.status).json({ error: error.message });
+    }
+
     const transaction = await db.sequelize.transaction();
     try {
       let clientId = client_id;
@@ -303,7 +348,17 @@ module.exports = {
         created_by: req.user.id,
       }, { transaction });
 
+      const assignment = assigneeIds.length > 0 ? {
+        project,
+        event: "assigned",
+        comment: assignmentComment,
+        recipientIds: await validateAssignees(assigneeIds, "additionals_update", ASSIGN_PERMISSION_ERROR, transaction),
+        userId: req.user.id,
+      } : null;
+      if (assignment) await recordAssignment(assignment, transaction);
+
       await transaction.commit();
+      if (assignment) notifyAssignment(assignment);
       return respondWithDetail(res, 201, project.id, req.user);
     } catch (error) {
       await transaction.rollback();
@@ -377,9 +432,17 @@ module.exports = {
   // Se puede volver a llamar sobre un adicional ya completado: es el caso de quien lo pasó a
   // Completado desde la edición (que no avisa a nadie) o de quien quiere cambiar los responsables.
   // El set se REEMPLAZA, no se mergea, igual que los responsables del PC.
+  //
+  // Deja un evento `finished` (con comentario opcional) en la bitácora de asignaciones (§88).
   finish: async (req, res) => {
     const assigneeIds = parseAssigneeIds(req.body.assignee_ids);
     if (assigneeIds.length === 0) return res.status(400).json({ error: "Elegí al menos una persona de gerencia." });
+    let comment;
+    try {
+      comment = parseComment(req.body.comment);
+    } catch (error) {
+      return res.status(error.status).json({ error: error.message });
+    }
 
     const transaction = await db.sequelize.transaction();
     try {
@@ -391,18 +454,7 @@ module.exports = {
       if (project.status === "cancelled") throw httpError(400, "El adicional está cancelado.");
 
       // Solo gerencia (budgets_send): es quien puede cargar los márgenes y enviar el presupuesto.
-      const users = await db.User.findAll({
-        where: { id: assigneeIds },
-        include: [
-          { model: db.Role, as: "role", include: [{ model: db.Permission, as: "permissions" }] },
-          { model: db.Permission, as: "permissions" },
-        ],
-        transaction,
-      });
-      const validIds = users.filter((u) => userHasPermission(u, "budgets_send")).map((u) => u.id);
-      if (validIds.length !== assigneeIds.length) {
-        throw httpError(400, "Solo se puede asignar a personas de gerencia (con permiso para enviar presupuestos).");
-      }
+      const validIds = await validateAssignees(assigneeIds, "budgets_send", FINISH_PERMISSION_ERROR, transaction);
 
       // Con el presupuesto ya enviado no hay nada que presupuestar.
       const budget = await getCurrentAdditionalBudget(project.id, transaction);
@@ -417,7 +469,8 @@ module.exports = {
         finish_notified_at: new Date(),
         finish_notified_by: req.user.id,
       }, { transaction });
-      await project.setBudgetAssignees(validIds, { transaction });
+      const assignment = { project, event: "finished", comment, recipientIds: validIds, userId: req.user.id };
+      await recordAssignment(assignment, transaction);
 
       if (previousStatus !== "completed") {
         await recordAudit({
@@ -435,24 +488,102 @@ module.exports = {
       await transaction.commit();
 
       // Después del commit y sin romper nada: el estado ya se guardó (igual que notifyBudgetSent).
-      try {
-        notify(validIds, {
-          type: "additional_finished",
-          title: "Adicional finalizado — cerrar presupuesto",
-          body: `${project.code} — ${project.name} se finalizó: falta cerrar su presupuesto`,
-          url: `/dashboard/additionals/${project.id}`,
-          tag: `additional-finish-${project.id}`,
-          entity: { type: "project", id: project.id },
-          excludeUserId: req.user.id,
-        });
-      } catch (notifyError) {
-        console.error(`[additional-finish] error avisando la finalización del adicional ${project.id}:`, notifyError.message);
-      }
+      notifyAssignment(assignment);
 
       return respondWithDetail(res, 200, project.id, req.user);
     } catch (error) {
       await transaction.rollback();
       return (error.status ? res.status(error.status).json({ error: error.message }) : sendServerError(res, error));
+    }
+  },
+
+  // Asignar / reasignar responsables (FLOWS.md §88). Va por PUT para que authPermission lo resuelva a
+  // additionals_update: sin permiso nuevo. Se puede asignar a quien tenga additionals_update (o
+  // admin_granted), así el responsable se la puede pasar a otro. El set se REEMPLAZA, como en la PC.
+  assign: async (req, res) => {
+    const assigneeIds = parseAssigneeIds(req.body.assignee_ids);
+    if (assigneeIds.length === 0) return res.status(400).json({ error: "Elegí al menos un responsable." });
+    let comment;
+    try {
+      comment = parseComment(req.body.comment);
+    } catch (error) {
+      return res.status(error.status).json({ error: error.message });
+    }
+
+    const transaction = await db.sequelize.transaction();
+    try {
+      const project = await db.Project.findOne({ where: { id: req.params.id, is_additional: true }, transaction });
+      if (!project) {
+        await transaction.rollback();
+        return res.status(404).json({ error: "Adicional no encontrado." });
+      }
+      if (project.status === "cancelled") throw httpError(400, "El adicional está cancelado.");
+      // Completado: los responsables son gerencia para cerrar el presupuesto; la salida es volver a
+      // "Notificar finalización" (o reabrirlo cambiando el estado desde la edición).
+      if (project.status === "completed") {
+        throw httpError(400, "El adicional está completado: para cambiar a quién se le pidió el presupuesto usá «Notificar finalización».");
+      }
+
+      const recipientIds = await validateAssignees(assigneeIds, "additionals_update", ASSIGN_PERMISSION_ERROR, transaction);
+      const hadAssignees = (await project.countBudgetAssignees({ transaction })) > 0;
+      const assignment = {
+        project, event: hadAssignees ? "reassigned" : "assigned", comment, recipientIds, userId: req.user.id,
+      };
+      await recordAssignment(assignment, transaction);
+
+      await transaction.commit();
+      notifyAssignment(assignment);
+      return respondWithDetail(res, 200, project.id, req.user);
+    } catch (error) {
+      await transaction.rollback();
+      return (error.status ? res.status(error.status).json({ error: error.message }) : sendServerError(res, error));
+    }
+  },
+
+  // Bitácora del adicional (FLOWS.md §88), mismo formato que GET /quote-requests/:id/history: eventos de
+  // AdditionalAssignmentLogs + eventos SINTETIZADOS de todos sus presupuestos (sent_at/approved_at/
+  // rejected_at). Mismo límite aceptado que en la PC: un reenvío pisa sent_at. additionals_read.
+  history: async (req, res) => {
+    try {
+      const project = await db.Project.findOne({ where: { id: req.params.id, is_additional: true }, attributes: ["id"] });
+      if (!project) return res.status(404).json({ error: "Adicional no encontrado." });
+
+      const logs = await db.AdditionalAssignmentLog.findAll({
+        where: { project_id: project.id },
+        include: [
+          { model: db.User, as: "changedByUser", attributes: ["id", "name", "lastname"] },
+          { model: db.User, as: "recipients", attributes: ["id", "name", "lastname"], through: { attributes: [] } },
+        ],
+      });
+      const budgets = await db.Budget.findAll({
+        where: { project_id: project.id },
+        attributes: ["id", "number", "status", "sent_at", "approved_at", "rejected_at", "rejection_reason"],
+        include: [{ model: db.User, as: "approvedBy", attributes: ["id", "name", "lastname"] }],
+      });
+
+      const entries = logs.map((log) => ({
+        id: `assignment-${log.id}`,
+        source: "additional",
+        event: log.event,
+        at: log.changed_at,
+        actor: toUserRef(log.changedByUser),
+        recipients: (log.recipients || []).map(toUserRef),
+        comment: log.comment,
+        budget: null,
+      }));
+      for (const budget of budgets) {
+        const budgetRef = { id: budget.id, number: budget.number };
+        const base = { source: "budget", recipients: [], budget: budgetRef };
+        if (budget.sent_at) entries.push({ ...base, id: `budget-${budget.id}-sent`, event: "budget_sent", at: budget.sent_at, actor: null, comment: null });
+        if (budget.approved_at) entries.push({ ...base, id: `budget-${budget.id}-approved`, event: "budget_approved", at: budget.approved_at, actor: toUserRef(budget.approvedBy), comment: null });
+        if (budget.rejected_at) entries.push({ ...base, id: `budget-${budget.id}-rejected`, event: "budget_rejected", at: budget.rejected_at, actor: null, comment: budget.rejection_reason });
+      }
+      // Desc por fecha; a igual fecha, el log más nuevo primero (ids crecientes).
+      entries.sort((a, b) => new Date(b.at) - new Date(a.at) || String(b.id).localeCompare(String(a.id), undefined, { numeric: true }));
+
+      return res.status(200).json({ data: entries });
+    } catch (error) {
+      return sendServerError(res, error);
     }
   },
 

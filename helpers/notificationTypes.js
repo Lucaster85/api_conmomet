@@ -18,6 +18,8 @@ const NOTIFICATION_TYPES = [
   "oca_budget_pending",
   // Un adicional se dio por finalizado y gerencia tiene que cerrar su presupuesto (flujo 50).
   "additional_finished",
+  // Te asignaron (o reasignaron) un adicional, con comentario opcional (flujo 88).
+  "additional_assigned",
   // Eventos de reloj: no los dispara nadie, los dispara el calendario. Los genera el barrido
   // oportunista de services/expirationNotifier.js (flujo 38). Que "por vencer" y "vencido" sean
   // tipos distintos es lo que hace que un documento vuelva a avisar al pasar de uno al otro.
