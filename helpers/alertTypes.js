@@ -29,6 +29,8 @@ const ALERT_TYPES = [
   // FCE rechazadas por el cliente sin nota de crédito de anulación emitida, y FCE aceptadas con opción ADC todavía sin informar al ADC (flujo 78).
   "fce_rejected",
   "fce_adc_pending",
+  // Egresos en borrador cuya fecha de egreso ya pasó, sin confirmar (PLAN_BAJA_QUINCENA_V2.md §1.6).
+  "termination_pending_confirm",
 ];
 
 function isValidAlertType(alertType) {

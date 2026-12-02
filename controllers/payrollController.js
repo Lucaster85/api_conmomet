@@ -12,6 +12,8 @@ const { semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 const { INDEMNITY_LINE_TYPES, FinalPayrollError, findTerminationOfEntry, confirmFinalEntry, onFinalEntryPaid, computePendingDebt } = require("../services/finalPayrollService");
 const { todayArgentina, sacGenerationStartDate, loadSemesterEntries, hasSemesterEntry, computeEmployeeSac, buildSacAdjustmentLines } = require("../services/sacService");
+const { findCurrentTerminationsFor } = require("../services/terminationGuards");
+const { discardDraftEntry, PayrollEntryDiscardError } = require("../services/payrollEntryDiscard");
 
 /**
  * Rounds to 2 decimal places.
@@ -1016,10 +1018,57 @@ module.exports = {
         // mes, en second_half). Jornalizados y quincenales fijos se liquidan en cada quincena.
         whereClause.pay_type = { [Op.in]: ["hourly", "biweekly_fixed"] };
       }
-      const employees = await db.Employee.findAll({
+      let employees = await db.Employee.findAll({
         where: whereClause,
         include: [{ model: db.Category, as: "category", attributes: ["id", "name", "guild_hourly_rate", "guild_id"] }],
       });
+
+      // Empleados con un egreso vigente cuyo último día ya entró en este período: no se generan
+      // (PLAN_BAJA_QUINCENA_V2.md §1.3/D3). Pasada previa, ANTES del loop de generación: si el
+      // loop de abajo aborta a mitad de camino (L1102/L1375 más abajo), los descartes ya hechos
+      // acá quedan igual — son independientes de la generación que sigue (ver D4).
+      const skipped = [];
+      const terminations = await findCurrentTerminationsFor(
+        employees.map((e) => e.id),
+        { onOrBefore: period.end_date }
+      );
+      if (terminations.size > 0) {
+        const terminatedIds = [...terminations.keys()];
+        const existingEntries = await db.PayrollEntry.findAll({
+          where: { pay_period_id: period.id, employee_id: { [Op.in]: terminatedIds } },
+        });
+        const entryByEmployee = new Map(existingEntries.map((e) => [e.employee_id, e]));
+        for (const employeeId of terminatedIds) {
+          const termination = terminations.get(employeeId);
+          const emp = employees.find((e) => e.id === employeeId);
+          const entry = entryByEmployee.get(employeeId);
+          let removedDraft = false;
+          let reason = "Tiene un egreso en curso cuyo último día entra en esta quincena.";
+          if (entry && entry.status !== "draft") {
+            reason = "Ya tiene una liquidación confirmada o pagada en esta quincena; no se toca.";
+          } else if (entry) {
+            const discardT = await db.sequelize.transaction();
+            try {
+              await discardDraftEntry(entry, { userId: req.user?.id, trigger: "payroll_generate_skip", transaction: discardT });
+              await discardT.commit();
+              removedDraft = true;
+            } catch (discardError) {
+              await discardT.rollback();
+              throw discardError;
+            }
+          }
+          skipped.push({
+            employee_id: employeeId,
+            employee_name: `${emp.name} ${emp.lastname}`,
+            termination_date: termination.termination_date,
+            termination_status: termination.status,
+            removed_draft: removedDraft,
+            reason,
+          });
+        }
+        employees = employees.filter((e) => !terminations.has(e.id));
+      }
+
       const generated = [];
 
       // Fetch rate changes for this period (pending = new, applied = already calculated but period still open)
@@ -1381,7 +1430,7 @@ module.exports = {
          await rc.update({ status: 'applied' });
       }
 
-      return res.status(201).json({ count: generated.length, data: generated });
+      return res.status(201).json({ count: generated.length, data: generated, skipped });
     } catch (error) {
       return sendServerError(res, error);
     }
@@ -1429,6 +1478,35 @@ module.exports = {
 
       return res.status(200).json({ data: entry });
     } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
+  // DELETE /payroll/:id — botón "Eliminar borrador" de Quincenas. A diferencia de confirm/pay,
+  // funciona con la quincena cerrada (D1 de PLAN_BAJA_QUINCENA_V2.md): es un borrador, nunca se
+  // pagó. Solo se rechaza con la quincena `paid`.
+  destroy: async (req, res) => {
+    const t = await db.sequelize.transaction();
+    try {
+      const entry = await db.PayrollEntry.findByPk(req.params.id, {
+        include: [{ model: db.PayPeriod, as: "payPeriod" }],
+        transaction: t,
+      });
+      if (!entry) {
+        await t.rollback();
+        return res.status(404).json({ error: "Liquidación no encontrada." });
+      }
+      if (entry.payPeriod.status === "paid") {
+        await t.rollback();
+        return res.status(400).json({ error: "No se puede eliminar una liquidación de una quincena ya pagada." });
+      }
+
+      const summary = await discardDraftEntry(entry, { userId: req.user?.id, trigger: "manual", transaction: t });
+      await t.commit();
+      return res.status(200).json({ data: summary });
+    } catch (error) {
+      await t.rollback();
+      if (error instanceof PayrollEntryDiscardError) return res.status(error.status).json({ error: error.message });
       return sendServerError(res, error);
     }
   },

@@ -230,6 +230,9 @@ router.get("/documents/:id/history", verifyToken, authPermission, documentContro
    confirmar y anular no calzan en update/delete, así que van con requirePermission. */
 router.get("/employee-terminations", verifyToken, authPermission, employeeTerminationController.getAll);
 router.get("/employee-terminations/agreement-alerts", verifyToken, authPermission, requirePermission("employee_salaries_read"), employeeTerminationController.agreementAlerts);
+// Va ANTES de /:id, igual que agreement-alerts: si quedara después, Express la matchea como
+// :id = "pending-confirm-alerts" (PLAN_BAJA_QUINCENA_V2.md §1.6).
+router.get("/employee-terminations/pending-confirm-alerts", verifyToken, authPermission, employeeTerminationController.pendingConfirmAlerts);
 router.get("/employee-terminations/:id", verifyToken, authPermission, employeeTerminationController.get);
 router.get("/employee-terminations/:id/calculation", verifyToken, authPermission, requirePermission("employee_salaries_read"), employeeTerminationController.calculation);
 router.post("/employee-terminations", verifyToken, authPermission, employeeTerminationController.create);
@@ -283,6 +286,9 @@ router.get("/payroll/:payPeriodId", verifyToken, authPermission, payrollControll
 router.post("/payroll/:payPeriodId/generate", verifyToken, authPermission, payrollController.generate);
 router.get("/payroll/entry/:id/lines", verifyToken, authPermission, payrollController.getLines);
 router.put("/payroll/:id", verifyToken, authPermission, payrollController.update);
+// requirePermission explícito, no authPermission: authPermission derivaría payroll_delete, que no
+// existe en el seed (solo payroll_read/write/update) — usarlo exigiría una migración.
+router.delete("/payroll/:id", verifyToken, requirePermission("payroll_write"), payrollController.destroy);
 router.put("/payroll/:id/confirm", verifyToken, authPermission, payrollController.confirm);
 router.put("/payroll/:id/pay", verifyToken, authPermission, payrollController.pay);
 router.put("/payroll/:id/signature", verifyToken, authPermission, upload.fields([{ name: 'signature', maxCount: 1 }]), payrollController.attachSignature);
