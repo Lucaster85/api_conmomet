@@ -22,6 +22,25 @@ const findTerminationInForce = (employeeId, transaction) =>
   });
 
 /**
+ * Batch de `findCurrentTermination`: egresos vigentes de varios empleados a la vez, cuyo último
+ * día ya entró en (o antes de) `onOrBefore` — usado por `payrollController#generate` y el detalle
+ * del egreso para evitar el N+1 de preguntar empleado por empleado.
+ * @returns {Promise<Map<number, object>>} employee_id → EmployeeTermination
+ */
+const findCurrentTerminationsFor = async (employeeIds, { onOrBefore }, transaction) => {
+  if (!employeeIds.length) return new Map();
+  const terminations = await db.EmployeeTermination.findAll({
+    where: {
+      employee_id: { [Op.in]: employeeIds },
+      status: { [Op.in]: CURRENT_STATUSES },
+      termination_date: { [Op.lte]: onOrBefore },
+    },
+    transaction,
+  });
+  return new Map(terminations.map((t) => [t.employee_id, t]));
+};
+
+/**
  * Mensaje de error si el empleado tiene un egreso confirmado, o null si se puede operar.
  * `what` completa la frase: "No se le pueden otorgar adelantos".
  */
@@ -35,6 +54,7 @@ module.exports = {
   CURRENT_STATUSES,
   IN_FORCE_STATUSES,
   findCurrentTermination,
+  findCurrentTerminationsFor,
   findTerminationInForce,
   terminationBlockMessage,
 };

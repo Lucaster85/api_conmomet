@@ -5,6 +5,8 @@ const { uploadToR2, deleteFromR2, userHasPermission } = require("../helpers");
 const { recordAudit } = require("../services/auditLogService");
 const { findCurrentTermination } = require("../services/terminationGuards");
 const { calculateTermination } = require("../services/terminationCalculationService");
+const { discardDraftEntry, formatPeriodLabel } = require("../services/payrollEntryDiscard");
+const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 const {
   findActiveAgreement, createAgreement, updateAgreement, cancelAgreement, payInstallment, findOverdueInstallments,
 } = require("../services/terminationAgreementService");
@@ -62,41 +64,41 @@ const holidayDates = async () => {
 };
 
 /**
- * Motivos por los que un borrador todavía no se puede confirmar. Hoy: una liquidación en borrador
- * en una quincena que alcanza o supera la fecha de egreso (se liquidaría dos veces con la final
- * y pagaría días posteriores al egreso). Hay que borrarla antes de confirmar (PLAN_EGRESOS §9).
+ * Liquidaciones en borrador que `confirm` absorbe (ver PLAN_BAJA_QUINCENA_V2.md §1.5): una
+ * quincena que alcanza o supera la fecha de egreso se liquidaría dos veces con la final y
+ * pagaría días posteriores al egreso, así que confirmar las elimina revirtiendo lo que ya
+ * imputaban (`discardDraftEntry`) y sus haberes hasta la fecha de egreso van a la final.
  */
-const getConfirmBlockers = async (termination, transaction) => {
-  const blockers = [];
-
-  // Confirmar deja al empleado inactivo y lo saca de las quincenas: con una fecha futura (ej: un
-  // preaviso que se trabaja) dejaría de liquidarse hoy. El borrador sirve justamente para eso.
-  if (termination.termination_date > todayIso()) {
-    blockers.push(
-      `La fecha de egreso (${termination.termination_date}) todavía no llegó. Confirmá el egreso a partir de esa fecha: hasta entonces el empleado sigue activo y se liquida con normalidad.`
-    );
-  }
-
-  const draftEntries = await db.PayrollEntry.findAll({
+const findBlockingDraftEntries = (termination, transaction) =>
+  db.PayrollEntry.findAll({
     where: { employee_id: termination.employee_id, status: "draft" },
     include: [
       {
         model: db.PayPeriod,
         as: "payPeriod",
         required: true,
-        attributes: ["id", "type", "year", "month", "start_date", "end_date"],
+        attributes: ["id", "type", "year", "month", "start_date", "end_date", "status"],
         where: {
-          type: { [Op.notIn]: ["sac", "final"] },
+          type: { [Op.notIn]: NON_QUINCENA_TYPES },
           end_date: { [Op.gte]: termination.termination_date },
         },
       },
     ],
     transaction,
   });
-  for (const entry of draftEntries) {
-    const p = entry.payPeriod;
+
+/**
+ * Motivo por el que un borrador todavía no se puede confirmar: la fecha de egreso es futura.
+ * Confirmar deja al empleado inactivo y lo saca de las quincenas, así que con una fecha futura
+ * (ej: un preaviso que se trabaja) dejaría de liquidarse hoy — el borrador sirve justamente para
+ * eso. Los borradores de la quincena en curso ya NO bloquean: se absorben al confirmar
+ * (`draft_entries_to_discard` en `buildDetail`).
+ */
+const getConfirmBlockers = (termination) => {
+  const blockers = [];
+  if (termination.termination_date > todayIso()) {
     blockers.push(
-      `Tiene una liquidación en borrador en la quincena ${p.start_date} – ${p.end_date}. Eliminala antes de confirmar el egreso: los haberes hasta la fecha de egreso se pagan en la liquidación final.`
+      `La fecha de egreso (${termination.termination_date}) todavía no llegó. Confirmá el egreso a partir de esa fecha: hasta entonces el empleado sigue activo y se liquida con normalidad.`
     );
   }
   return blockers;
@@ -120,11 +122,59 @@ const buildDetail = async (termination, req) => {
     documents: plainDocs,
     today: todayIso(),
   });
-  detail.confirm_blockers = termination.status === "draft" ? await getConfirmBlockers(termination) : [];
+  detail.confirm_blockers = termination.status === "draft" ? getConfirmBlockers(termination) : [];
 
   // Liquidación final y deuda pendiente: son montos, así que sin employee_salaries_read solo viaja
   // el estado de la liquidación.
   const canSeeAmounts = userHasPermission(req.user, "employee_salaries_read");
+
+  // Nombre a propósito distinto de `confirm_blockers` y del flag del request: no son la misma
+  // cosa, así que no pueden compartir vocabulario (ver PLAN_BAJA_QUINCENA_V2.md §1.5).
+  detail.draft_entries_to_discard = [];
+  if (termination.status === "draft") {
+    const draftEntries = await findBlockingDraftEntries(termination);
+    if (draftEntries.length > 0) {
+      const entryIds = draftEntries.map((e) => e.id);
+      const [loanInstallmentCounts, advanceCounts, adjustmentCounts] = await Promise.all([
+        db.LoanInstallment.findAll({
+          where: { payroll_entry_id: { [Op.in]: entryIds } },
+          attributes: ["payroll_entry_id", [db.sequelize.fn("COUNT", db.sequelize.col("id")), "count"]],
+          group: ["payroll_entry_id"],
+          raw: true,
+        }),
+        db.SalaryAdvance.findAll({
+          where: { employee_id: termination.employee_id, pay_period_id: { [Op.in]: draftEntries.map((e) => e.pay_period_id) } },
+          attributes: ["pay_period_id", [db.sequelize.fn("COUNT", db.sequelize.col("id")), "count"]],
+          group: ["pay_period_id"],
+          raw: true,
+        }),
+        db.PayrollAdjustment.findAll({
+          where: { payroll_entry_id: { [Op.in]: entryIds } },
+          attributes: ["payroll_entry_id", [db.sequelize.fn("COUNT", db.sequelize.col("id")), "count"]],
+          group: ["payroll_entry_id"],
+          raw: true,
+        }),
+      ]);
+      const loanCountByEntry = new Map(loanInstallmentCounts.map((r) => [r.payroll_entry_id, Number(r.count)]));
+      const advanceCountByPeriod = new Map(advanceCounts.map((r) => [r.pay_period_id, Number(r.count)]));
+      const adjustmentCountByEntry = new Map(adjustmentCounts.map((r) => [r.payroll_entry_id, Number(r.count)]));
+
+      detail.draft_entries_to_discard = draftEntries.map((entry) => ({
+        entry_id: entry.id,
+        pay_period_id: entry.pay_period_id,
+        period_label: formatPeriodLabel(entry.payPeriod),
+        start_date: entry.payPeriod.start_date,
+        end_date: entry.payPeriod.end_date,
+        period_status: entry.payPeriod.status,
+        gross_amount: canSeeAmounts ? entry.gross_amount : null,
+        net_amount: canSeeAmounts ? entry.net_amount : null,
+        has_adjustments: (adjustmentCountByEntry.get(entry.id) || 0) > 0,
+        loan_installments: loanCountByEntry.get(entry.id) || 0,
+        advances_linked: advanceCountByPeriod.get(entry.pay_period_id) || 0,
+      }));
+    }
+  }
+
   const entry = await loadFinalEntry(termination);
   detail.final_payroll = entry ? serializeFinalEntry(entry, canSeeAmounts) : null;
   detail.pending_debt = canSeeAmounts && (termination.status === "confirmed" || termination.status === "settled")
@@ -339,10 +389,38 @@ module.exports = {
         return res.status(400).json({ error: `No se puede confirmar un egreso en estado: ${termination.status}.` });
       }
 
-      const blockers = await getConfirmBlockers(termination, t);
+      const blockers = getConfirmBlockers(termination);
       if (blockers.length > 0) {
         await t.rollback();
         return res.status(400).json({ error: blockers[0], errors: blockers });
+      }
+
+      const draftEntries = await findBlockingDraftEntries(termination, t);
+      const discardDraftEntries = req.body.discard_draft_entries === true;
+      if (draftEntries.length > 0 && !discardDraftEntries) {
+        await t.rollback();
+        const errors = draftEntries.map((entry) => {
+          const canDeleteFromLiquidaciones = entry.payPeriod.status !== "paid";
+          return (
+            `Tiene una liquidación en borrador en la quincena ${formatPeriodLabel(entry.payPeriod)}. ` +
+            `Confirmá la baja eligiendo liquidar todo en la liquidación final (se elimina ese borrador)` +
+            (canDeleteFromLiquidaciones ? ", o eliminalo desde Liquidaciones." : ".")
+          );
+        });
+        return res.status(400).json({ error: errors[0], errors });
+      }
+      if (draftEntries.length > 0 && discardDraftEntries && !userHasPermission(req.user, "payroll_write")) {
+        await t.rollback();
+        return res.status(400).json({
+          error: "Para eliminar el borrador de la quincena necesitás permiso de liquidaciones; pedíselo a quien liquida o que lo elimine desde Liquidaciones.",
+        });
+      }
+
+      const discardedSummaries = [];
+      for (const entry of draftEntries) {
+        discardedSummaries.push(
+          await discardDraftEntry(entry, { userId: req.user.id, trigger: "termination_confirm", transaction: t })
+        );
       }
 
       const employee = await db.Employee.findByPk(termination.employee_id, { transaction: t });
@@ -369,6 +447,7 @@ module.exports = {
             employee_id: employee.id,
             previous_employee_status: previousStatus,
             termination_date: termination.termination_date,
+            discarded_draft_entries: discardedSummaries,
           },
           userId: req.user.id,
         },
@@ -549,6 +628,33 @@ module.exports = {
   agreementAlerts: async (req, res) => {
     try {
       return res.status(200).json({ data: await findOverdueInstallments() });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
+  // GET /employee-terminations/pending-confirm-alerts — egresos en borrador cuya fecha ya pasó
+  // (aviso del tablero, PLAN_BAJA_QUINCENA_V2.md §1.6). Sin montos: no lleva employee_salaries_read.
+  pendingConfirmAlerts: async (req, res) => {
+    try {
+      const today = todayIso();
+      const terminations = await db.EmployeeTermination.findAll({
+        where: { status: "draft", termination_date: { [Op.lte]: today } },
+        include: [{ model: db.Employee, as: "employee", attributes: ["id", "name", "lastname"] }],
+      });
+      const msPerDay = 24 * 60 * 60 * 1000;
+      const data = terminations.map((termination) => ({
+        id: termination.id,
+        type: termination.type,
+        termination_date: termination.termination_date,
+        days_overdue: Math.floor((new Date(today) - new Date(termination.termination_date)) / msPerDay),
+        employee: {
+          id: termination.employee.id,
+          name: termination.employee.name,
+          lastname: termination.employee.lastname,
+        },
+      }));
+      return res.status(200).json({ data });
     } catch (error) {
       return sendServerError(res, error);
     }
