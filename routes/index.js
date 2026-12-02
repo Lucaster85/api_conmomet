@@ -152,6 +152,7 @@ router.get("/lookup/categories", verifyToken, lookupController.categories);
 router.get("/lookup/interviewers", verifyToken, lookupController.interviewers);
 router.get("/lookup/employee-document-categories", verifyToken, lookupController.employeeDocumentCategories);
 router.get("/lookup/budget-managers", verifyToken, lookupController.budgetManagers);
+router.get("/lookup/additional-assignees", verifyToken, lookupController.additionalAssignees);
 
 /* ROLE */
 router.get("/roles", verifyToken, authPermission, roleController.getAll);
@@ -527,6 +528,9 @@ router.post("/additionals", verifyToken, authPermission, additionalController.cr
 router.put("/additionals/:id", verifyToken, authPermission, additionalController.update);
 router.put("/additionals/:id/materials", verifyToken, authPermission, additionalController.updateMaterials);
 router.put("/additionals/:id/finish", verifyToken, authPermission, additionalController.finish);
+// Asignación de responsables + bitácora (FLOWS.md §88): PUT → additionals_update, GET → additionals_read.
+router.put("/additionals/:id/assign", verifyToken, authPermission, additionalController.assign);
+router.get("/additionals/:id/history", verifyToken, authPermission, additionalController.history);
 router.post("/additionals/:id/budgets", verifyToken, authPermission, additionalController.newBudget);
 router.delete("/additionals/:id", verifyToken, authPermission, additionalController.destroy);
 
