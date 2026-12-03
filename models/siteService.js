@@ -12,6 +12,9 @@ module.exports = () => {
       text: { type: DataTypes.TEXT, allowNull: true },
       bullets: { type: DataTypes.JSON, allowNull: false, defaultValue: [] },
       icon: { type: DataTypes.STRING(40), allowNull: false, comment: "clave de PUBLIC_ICONS del frontend" },
+      // Imagen de fondo de la tarjeta (FLOWS.md §90 Etapa 5): referencia del bucket del sitio. Nunca sale cruda en
+      // la API: se resuelve con publicImageUrl.
+      image_url: { type: DataTypes.STRING(255), allowNull: true },
       display_order: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
       is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
     },

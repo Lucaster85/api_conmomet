@@ -7,7 +7,7 @@
 // El ABM va bajo /system-settings/site y lo gobierna system_settings_update (sin permiso nuevo). La lectura
 // pública (GET /public/site) es solo de lectura y va sin auth, igual que GET /public/media/type/:type.
 const { sendServerError } = require("../helpers/httpErrors");
-const { publicImageUrl } = require("../helpers/r2Storage");
+const { publicImageUrl, validateSiteImage, uploadSiteImage, deleteSiteImage } = require("../helpers/r2Storage");
 const { SITE_ICON_KEYS } = require("../helpers/siteIcons");
 const db = require("../models");
 
@@ -224,6 +224,11 @@ const serializeLink = (l) => ({
 
 const ORDER = [["display_order", "ASC"], ["id", "ASC"]];
 
+// `image` es la URL para mostrar (pública fija o firmada); la referencia guardada (`image_url`) no sale.
+async function withServiceImage(service) {
+  return { ...serializeService(service), image: service.image_url ? await publicImageUrl(service.image_url) : null };
+}
+
 async function loadSite({ onlyActive }) {
   const [blocks, services, clients, links] = await Promise.all([
     db.SiteBlockText.findAll({ order: [["block_type", "ASC"]] }),
@@ -235,7 +240,7 @@ async function loadSite({ onlyActive }) {
   return {
     // Los bloques ocultos se devuelven con is_visible=false: el frontend necesita saberlo para sacarlos del menú.
     blocks: blocks.map(serializeBlock),
-    services: visible(services).map(serializeService),
+    services: await Promise.all(visible(services).map(withServiceImage)),
     clients: visible(clients).map(serializeClient),
     links: visible(links).map(serializeLink),
     // ¿Alguna vez se cargó algo, aunque hoy esté todo desactivado? El sitio usa la lista de la base solo si sí:
@@ -268,14 +273,14 @@ async function nextOrder(Model) {
 }
 
 // Genera create / update / destroy / reorder para una lista ordenable.
-function listHandlers({ Model, parse, serialize, notFound }) {
+function listHandlers({ Model, parse, serialize, notFound, onDestroy }) {
   return {
     create: async (req, res) => {
       try {
         const { values, error } = parse(req.body || {}, null);
         if (error) return res.status(400).json({ error });
         const item = await Model.create({ ...values, display_order: await nextOrder(Model) });
-        return res.status(201).json({ data: serialize(item) });
+        return res.status(201).json({ data: await serialize(item) });
       } catch (err) {
         return sendServerError(res, err);
       }
@@ -288,7 +293,7 @@ function listHandlers({ Model, parse, serialize, notFound }) {
         const { values, error } = parse(req.body || {}, item);
         if (error) return res.status(400).json({ error });
         await item.update(values);
-        return res.status(200).json({ data: serialize(item) });
+        return res.status(200).json({ data: await serialize(item) });
       } catch (err) {
         return sendServerError(res, err);
       }
@@ -299,6 +304,7 @@ function listHandlers({ Model, parse, serialize, notFound }) {
         const item = await Model.findByPk(req.params.id);
         if (!item) return res.status(404).json({ error: notFound });
         await item.destroy();
+        if (onDestroy) await onDestroy(item);
         return res.status(200).json({ message: "Eliminado correctamente." });
       } catch (err) {
         return sendServerError(res, err);
@@ -374,7 +380,50 @@ module.exports = {
     }
   },
 
-  services: listHandlers({ Model: db.SiteService, parse: parseService, serialize: serializeService, notFound: "Servicio no encontrado." }),
+  services: {
+    ...listHandlers({
+      Model: db.SiteService,
+      parse: parseService,
+      serialize: withServiceImage,
+      notFound: "Servicio no encontrado.",
+      // El archivo no sirve más: el servicio borrado no se puede recuperar desde el ABM.
+      onDestroy: (service) => deleteSiteImage(service.image_url),
+    }),
+
+    // POST /system-settings/site/services/:id/image (multipart `file`) — imagen de fondo de la tarjeta (§90 Etapa 5).
+    // Sube la nueva, la guarda y recién después borra la anterior: si algo falla, el servicio apunta a una que existe.
+    uploadImage: async (req, res) => {
+      try {
+        const service = await db.SiteService.findByPk(req.params.id);
+        if (!service) return res.status(404).json({ error: "Servicio no encontrado." });
+        const error = validateSiteImage(req.file);
+        if (error) return res.status(400).json({ error });
+
+        const previous = service.image_url;
+        await service.update({ image_url: await uploadSiteImage(req.file, "services") });
+        if (previous) await deleteSiteImage(previous);
+        return res.status(200).json({ data: await withServiceImage(service) });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+
+    // DELETE /system-settings/site/services/:id/image — la tarjeta vuelve a ser lisa.
+    removeImage: async (req, res) => {
+      try {
+        const service = await db.SiteService.findByPk(req.params.id);
+        if (!service) return res.status(404).json({ error: "Servicio no encontrado." });
+        const previous = service.image_url;
+        if (previous) {
+          await service.update({ image_url: null });
+          await deleteSiteImage(previous);
+        }
+        return res.status(200).json({ data: await withServiceImage(service) });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+  },
   clients: listHandlers({ Model: db.SiteClient, parse: parseClient, serialize: serializeClient, notFound: "Cliente no encontrado." }),
   links: listHandlers({ Model: db.SiteLink, parse: parseLink, serialize: serializeLink, notFound: "Enlace no encontrado." }),
 };

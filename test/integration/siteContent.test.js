@@ -6,9 +6,14 @@
 jest.mock("../../helpers/r2Storage", () => ({
   ...jest.requireActual("../../helpers/r2Storage"),
   publicImageUrl: jest.fn(async (ref) => (ref ? `${ref}?resuelta` : null)),
+  uploadSiteImage: jest.fn(async (_file, folder) => `https://m.example.com/site/${folder}/nueva.jpg`),
+  deleteSiteImage: jest.fn(async () => {}),
 }));
 
 const db = require("../../models");
+const { uploadSiteImage, deleteSiteImage } = require("../../helpers/r2Storage");
+
+const JPG = { filename: "foto.jpg", contentType: "image/jpeg" };
 const { createActor, as, request, app } = require("../helpers/auth");
 
 const ADMIN = ["system_settings_update"];
@@ -83,6 +88,16 @@ describe("GET /public/site", () => {
     ]);
   });
 
+  it("cada servicio trae su imagen de fondo resuelta, o null", async () => {
+    await service("Con imagen", { image_url: "https://m.example.com/site/services/a.jpg", display_order: 0 });
+    await service("Sin imagen", { display_order: 1 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.services.map((s) => s.image)).toEqual(["https://m.example.com/site/services/a.jpg?resuelta", null]);
+    expect(res.body.data.services[0]).not.toHaveProperty("image_url");
+  });
+
   it("no expone timestamps ni borrados lógicos", async () => {
     const s = await service("Borrado");
     await s.destroy();
@@ -92,7 +107,7 @@ describe("GET /public/site", () => {
 
     expect(res.body.data.services).toHaveLength(1);
     expect(Object.keys(res.body.data.services[0]).sort()).toEqual(
-      ["bullets", "display_order", "icon", "id", "is_active", "text", "title"]
+      ["bullets", "display_order", "icon", "id", "image", "is_active", "text", "title"]
     );
   });
 });
@@ -110,6 +125,23 @@ describe("permisos del ABM del sitio", () => {
     ["POST", "/system-settings/site/links", { group: "contact", kind: "email", label: "Mail", value: "a@b.com", icon: "mail" }],
     ["PUT", "/system-settings/site/links/reorder", { orderedIds: [1] }],
   ];
+
+  // Los endpoints de imagen de un servicio necesitan un servicio existente y un multipart.
+  it.each([
+    ["POST", "con system_settings_update", { permissions: ADMIN }, 200],
+    ["POST", "sin el permiso", { permissions: ["users_read"] }, 401],
+    ["POST", "con admin_granted", { role: "admin" }, 200],
+    ["DELETE", "con system_settings_update", { permissions: ADMIN }, 200],
+    ["DELETE", "sin el permiso", { permissions: ["users_read"] }, 401],
+    ["DELETE", "con admin_granted", { role: "admin" }, 200],
+  ])("%s /system-settings/site/services/:id/image %s → %i", async (method, _label, actorSpec, status) => {
+    const actor = await createActor(actorSpec);
+    const s = await service("Con imagen");
+    const url = `/system-settings/site/services/${s.id}/image`;
+    const res =
+      method === "POST" ? await as(actor).post(url).attach("file", Buffer.from("x"), JPG) : await as(actor).delete(url);
+    expect(res.status).toBe(status);
+  });
 
   it.each(cases)("%s %s: pasa con system_settings_update", async (method, url, body) => {
     const actor = await createActor({ permissions: ADMIN });
@@ -272,6 +304,76 @@ describe("servicios", () => {
 
     expect((await as(actor).put("/system-settings/site/services/reorder").send({ orderedIds: [] })).status).toBe(400);
     expect((await as(actor).put("/system-settings/site/services/reorder").send({ orderedIds: ["1; DROP"] })).status).toBe(400);
+  });
+});
+
+describe("imagen de fondo de un servicio", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it("sube la imagen al bucket del sitio, en services, y la devuelve resuelta", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas");
+
+    const res = await as(actor).post(`/system-settings/site/services/${s.id}/image`).attach("file", Buffer.from("x"), JPG);
+
+    expect(res.status).toBe(200);
+    expect(uploadSiteImage).toHaveBeenCalledWith(expect.objectContaining({ mimetype: "image/jpeg" }), "services");
+    expect(res.body.data.image).toBe("https://m.example.com/site/services/nueva.jpg?resuelta");
+    expect((await s.reload()).image_url).toBe("https://m.example.com/site/services/nueva.jpg");
+    expect(deleteSiteImage).not.toHaveBeenCalled();
+  });
+
+  it("al reemplazarla borra la anterior", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
+
+    await as(actor).post(`/system-settings/site/services/${s.id}/image`).attach("file", Buffer.from("x"), JPG);
+
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
+    expect((await s.reload()).image_url).toBe("https://m.example.com/site/services/nueva.jpg");
+  });
+
+  it("quitarla deja el servicio sin imagen y borra el archivo", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
+
+    const res = await as(actor).delete(`/system-settings/site/services/${s.id}/image`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.image).toBeNull();
+    expect((await s.reload()).image_url).toBeNull();
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
+  });
+
+  it("rechaza un tipo inválido o una imagen de más de 8 MB con 400", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas");
+    const url = `/system-settings/site/services/${s.id}/image`;
+
+    const svg = await as(actor).post(url).attach("file", Buffer.from("<svg/>"), { filename: "a.svg", contentType: "image/svg+xml" });
+    const big = await as(actor).post(url).attach("file", Buffer.alloc(8 * 1024 * 1024 + 1), JPG);
+    const none = await as(actor).post(url);
+
+    expect(svg.status).toBe(400);
+    expect(big.status).toBe(400);
+    expect(none.status).toBe(400);
+    expect(uploadSiteImage).not.toHaveBeenCalled();
+  });
+
+  it("responde 404 si el servicio no existe", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).post("/system-settings/site/services/999/image").attach("file", Buffer.from("x"), JPG)).status).toBe(404);
+    expect((await as(actor).delete("/system-settings/site/services/999/image")).status).toBe(404);
+  });
+
+  it("al eliminar el servicio se borra su imagen", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
+
+    await as(actor).delete(`/system-settings/site/services/${s.id}`);
+
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
   });
 });
 

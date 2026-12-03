@@ -681,6 +681,9 @@ router.post("/system-settings/privacy-texts", verifyToken, requirePermission("sy
 const SITE_PERMISSION = "system_settings_update";
 router.get("/system-settings/site", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.getAll);
 router.put("/system-settings/site/blocks/:type", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.updateBlock);
+// Imagen de fondo de un servicio (FLOWS.md §90 Etapa 5): antes de las rutas genéricas /:id, como los /reorder.
+router.post("/system-settings/site/services/:id/image", verifyToken, requirePermission(SITE_PERMISSION), upload.single("file"), siteContentController.services.uploadImage);
+router.delete("/system-settings/site/services/:id/image", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.services.removeImage);
 for (const resource of ["services", "clients", "links"]) {
   const handlers = siteContentController[resource];
   router.put(`/system-settings/site/${resource}/reorder`, verifyToken, requirePermission(SITE_PERMISSION), handlers.reorder);
