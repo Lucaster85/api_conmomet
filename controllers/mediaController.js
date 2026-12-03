@@ -1,21 +1,28 @@
 const { sendServerError } = require("../helpers/httpErrors");
 const db = require("../models");
-const { uploadToR2, deleteFromR2, getSignedFileUrl } = require("../helpers");
+const { uploadToR2, validateSiteImage, uploadSiteImage, deleteSiteImage, publicImageUrl } = require("../helpers");
 
-// La landing no tiene sesión, así que las imágenes se firman acá con un TTL largo (6 h). `url` (la
-// referencia canónica) no se toca; el cliente muestra `view_url ?? url`. view_url nunca se persiste:
-// update() solo toma title/description/order/is_active del body.
-const VIEW_URL_TTL = 6 * 60 * 60;
+// Los tipos que se muestran en la web pública van al bucket público de imágenes del sitio (FLOWS.md §90,
+// Etapa 3), con su carpeta: `slider` = las obras de "Nuestro trabajo", `banner` = el carrusel de la portada.
+// El resto de los tipos (hoy sin uso) sigue en el bucket privado.
+const SITE_FOLDERS = { slider: "works", banner: "hero" };
 
+// La landing no tiene sesión: `view_url` es la URL pública fija si la imagen está en el bucket del sitio,
+// o una firmada por 6 h si es una imagen vieja del privado. `url` (la referencia guardada) no se toca; el
+// cliente muestra `view_url ?? url`. view_url nunca se persiste: update() solo toma
+// title/description/order/is_active del body.
 const withViewUrl = async (item) => {
   const plain = typeof item.toJSON === "function" ? item.toJSON() : item;
-  let view_url = null;
-  try {
-    view_url = await getSignedFileUrl(plain.url, { expiresIn: VIEW_URL_TTL });
-  } catch {
-    // Si falla la firma, el cliente cae a `url` (sigue andando mientras el bucket sea público).
-  }
-  return { ...plain, view_url };
+  return { ...plain, view_url: await publicImageUrl(plain.url) };
+};
+
+/** Sube el archivo de un Media según su tipo. Devuelve `{ error }` si no pasa la validación del sitio. */
+const storeFile = async (file, type) => {
+  const folder = SITE_FOLDERS[type];
+  if (!folder) return { url: await uploadToR2(file, type) };
+  const error = validateSiteImage(file);
+  if (error) return { error };
+  return { url: await uploadSiteImage(file, folder) };
 };
 
 module.exports = {
@@ -35,6 +42,19 @@ module.exports = {
     try {
       const { count, rows } = await db.Media.findAndCountAll({
         where: { type },
+        order: [["order", "ASC"], ["created_at", "DESC"]],
+      });
+      return res.status(200).json({ count, data: await Promise.all(rows.map(withViewUrl)) });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
+  // GET /public/media/type/:type — lo que ve la web: solo lo activo (el interruptor "Visible" del ABM).
+  publicGetByType: async (req, res) => {
+    try {
+      const { count, rows } = await db.Media.findAndCountAll({
+        where: { type: req.params.type, is_active: true },
         order: [["order", "ASC"], ["created_at", "DESC"]],
       });
       return res.status(200).json({ count, data: await Promise.all(rows.map(withViewUrl)) });
@@ -65,8 +85,14 @@ module.exports = {
       return res.status(400).json({ error: "El campo 'type' es requerido." });
     }
 
+    // En la portada el título es el texto alternativo de la imagen (accesibilidad y SEO): obligatorio.
+    if (type === "banner" && !String(title || "").trim()) {
+      return res.status(400).json({ error: "La descripción de la imagen es obligatoria." });
+    }
+
     try {
-      const url = await uploadToR2(file, type);
+      const { url, error } = await storeFile(file, type);
+      if (error) return res.status(400).json({ error });
 
       const media = await db.Media.create({
         title,
@@ -90,14 +116,29 @@ module.exports = {
       const { title, description, order, is_active } = req.body;
       const file = req.file;
 
-      let url = item.url;
-
-      if (file) {
-        await deleteFromR2(item.url);
-        url = await uploadToR2(file, item.type);
+      if (item.type === "banner" && title !== undefined && !String(title).trim()) {
+        return res.status(400).json({ error: "La descripción de la imagen es obligatoria." });
       }
 
-      await item.update({ title, description, order: order ? parseInt(order) : item.order, is_active, url });
+      const previousUrl = item.url;
+      let url = previousUrl;
+
+      // Primero se sube la nueva y se guarda; recién después se borra la anterior. Si algo falla en el
+      // medio, el artículo sigue apuntando a una imagen que existe.
+      if (file) {
+        const stored = await storeFile(file, item.type);
+        if (stored.error) return res.status(400).json({ error: stored.error });
+        url = stored.url;
+      }
+
+      // Solo lo que vino: el body es multipart (todo llega como texto) y un campo ausente no se toca.
+      const values = { url };
+      if (title !== undefined) values.title = title;
+      if (description !== undefined) values.description = description;
+      if (order) values.order = parseInt(order);
+      if (is_active !== undefined) values.is_active = is_active === true || is_active === "true";
+      await item.update(values);
+      if (url !== previousUrl) await deleteSiteImage(previousUrl);
 
       return res.status(200).json({ data: item });
     } catch (error) {
@@ -110,7 +151,8 @@ module.exports = {
       const item = await db.Media.findByPk(req.params.id);
       if (!item) return res.status(400).json({ error: "Recurso no encontrado." });
 
-      await deleteFromR2(item.url);
+      // deleteSiteImage borra del bucket que corresponda (público o, para las viejas, el privado)
+      await deleteSiteImage(item.url);
       await item.destroy();
 
       return res.status(200).json({ message: "Recurso eliminado correctamente." });

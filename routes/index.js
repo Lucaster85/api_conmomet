@@ -192,7 +192,7 @@ router.delete("/providers/:id", verifyToken, authPermission, providerController.
 // formatos son libres y cambiarlo rompería flujos. Los errores de multer los traduce el handler final de app.js.
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 5 } });
 
-router.get("/public/media/type/:type", mediaController.getByType);
+router.get("/public/media/type/:type", mediaController.publicGetByType);
 // Contenido editable de la landing (FLOWS.md §86): solo lectura, sin auth ni rate limit — mismo criterio que la
 // anterior. El rate limit y el honeypot de middlewares/publicForm.js son para las públicas que ESCRIBEN.
 router.get("/public/site", siteContentController.publicGet);
@@ -674,14 +674,23 @@ router.put("/system-settings", verifyToken, authPermission, systemSettingControl
 router.get("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.list);
 router.post("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.create);
 
-/* SITIO PÚBLICO (FLOWS.md §86) — contenido editable de la landing: textos de bloques, servicios, clientes y enlaces.
+/* SITIO PÚBLICO (FLOWS.md §86 y §90) — contenido editable de la landing: textos de bloques, servicios, clientes y enlaces.
    Va bajo /system-settings/* y con requirePermission("system_settings_update") explícito, incluso en el GET (mismo
    criterio que privacy-texts): no hace falta un permiso nuevo. Los /reorder se registran ANTES de /:id, si no Express
    matchea :id = "reorder". La lectura pública (GET /public/site) está más arriba, junto a /public/media. */
 const SITE_PERMISSION = "system_settings_update";
 router.get("/system-settings/site", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.getAll);
 router.put("/system-settings/site/blocks/:type", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.updateBlock);
-for (const resource of ["services", "clients", "links"]) {
+// Imagen de fondo de un servicio (FLOWS.md §90 Etapa 5): antes de las rutas genéricas /:id, como los /reorder.
+router.post("/system-settings/site/services/:id/image", verifyToken, requirePermission(SITE_PERMISSION), upload.single("file"), siteContentController.services.uploadImage);
+router.delete("/system-settings/site/services/:id/image", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.services.removeImage);
+// Clientes de la web (§90 Etapa 6): el listado real con su ficha web; no hay alta ni baja desde acá. /reorder antes de /:clientId.
+router.get("/system-settings/site/clients", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.clients.list);
+router.put("/system-settings/site/clients/reorder", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.clients.reorder);
+router.put("/system-settings/site/clients/:clientId", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.clients.update);
+router.post("/system-settings/site/clients/:clientId/logo", verifyToken, requirePermission(SITE_PERMISSION), upload.single("file"), siteContentController.clients.uploadLogo);
+router.delete("/system-settings/site/clients/:clientId/logo", verifyToken, requirePermission(SITE_PERMISSION), siteContentController.clients.removeLogo);
+for (const resource of ["services", "links"]) {
   const handlers = siteContentController[resource];
   router.put(`/system-settings/site/${resource}/reorder`, verifyToken, requirePermission(SITE_PERMISSION), handlers.reorder);
   router.post(`/system-settings/site/${resource}`, verifyToken, requirePermission(SITE_PERMISSION), handlers.create);

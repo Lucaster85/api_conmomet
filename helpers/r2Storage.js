@@ -138,6 +138,105 @@ const getSignedFileUrl = async (storedUrl, { expiresIn = 600, downloadName } = {
   return getSignedUrl(r2Client, new GetObjectCommand(params), { expiresIn });
 };
 
+// ---------------------------------------------------------------------------------------------
+// Bucket PÚBLICO de imágenes del sitio web (FLOWS.md §90, Etapa 3).
+//
+// Las imágenes de la landing (portada, obras, servicios, logos de clientes) van a un bucket propio con
+// dominio público: cada una tiene una URL fija que sirve la CDN de Cloudflare, cacheable para siempre
+// porque el nombre lleva un uuid (reemplazar una imagen genera OTRO archivo). Los documentos de la app
+// siguen en el bucket privado, que ni siquiera comparte nombre con este.
+//
+// Sin STORAGE_SITE_BUCKET + STORAGE_SITE_PUBLIC_URL (dev, staging o demo que todavía no lo tengan), todo
+// cae al bucket privado y a las URLs firmadas de siempre: funciona igual que antes, solo que sin la caché.
+// Las variables se leen en cada llamada (no al cargar el módulo) para que los tests puedan cambiarlas.
+
+const SITE_IMAGE_TYPES = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
+const SITE_IMAGE_MAX_BYTES = 8 * 1024 * 1024;
+const SITE_CACHE_CONTROL = "public, max-age=31536000, immutable";
+// Las firmadas de imágenes del sitio duran más que la regeneración de la landing (5 min): no vencen
+// mientras la página está en caché.
+const SITE_SIGNED_TTL = 6 * 60 * 60;
+
+const siteStorage = () => {
+  const bucket = process.env.STORAGE_SITE_BUCKET;
+  const publicUrl = (process.env.STORAGE_SITE_PUBLIC_URL || "").replace(/\/+$/, "");
+  return bucket && publicUrl ? { bucket, publicUrl } : null;
+};
+
+/**
+ * Valida una imagen del sitio: JPG, PNG o WebP y hasta `maxBytes`. SVG no: desde un bucket público se
+ * abre directo y puede llevar scripts.
+ * @returns {string|null} mensaje de error para un 400, o null si es válida
+ */
+const validateSiteImage = (file, { maxBytes = SITE_IMAGE_MAX_BYTES } = {}) => {
+  if (!file) return "No se adjuntó ninguna imagen.";
+  if (!SITE_IMAGE_TYPES[file.mimetype]) return "La imagen tiene que ser JPG, PNG o WebP.";
+  if (file.size > maxBytes) return `La imagen no puede pesar más de ${Math.round(maxBytes / (1024 * 1024))} MB.`;
+  return null;
+};
+
+/** Key `site/...` de una URL del bucket público, o null si no es de ahí (o es sospechosa). */
+const siteKeyFromUrl = (value) => {
+  const site = siteStorage();
+  if (!site || typeof value !== "string" || !value.startsWith(`${site.publicUrl}/`)) return null;
+  const key = value.slice(site.publicUrl.length + 1).split(/[?#]/)[0];
+  if (!key.startsWith("site/") || key.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) return null;
+  return key;
+};
+
+/**
+ * Sube una imagen del sitio. Con el bucket público configurado devuelve su URL pública fija
+ * (`${STORAGE_SITE_PUBLIC_URL}/site/<folder>/<uuid>.<ext>`); si no, la sube al privado como uploadToR2.
+ * La extensión sale del mimetype (ya validado), no del nombre que mandó el navegador.
+ * @param {Express.Multer.File} file
+ * @param {string} folder - "hero", "works", "services" o "clients"
+ * @returns {Promise<string>} referencia a guardar en la base
+ */
+const uploadSiteImage = async (file, folder) => {
+  const site = siteStorage();
+  if (!site) return uploadToR2(file, `site/${folder}`);
+
+  const ext = SITE_IMAGE_TYPES[file.mimetype] || path.extname(file.originalname).toLowerCase() || ".bin";
+  const key = `site/${folder}/${randomUUID()}${ext}`;
+  await r2Client.send(
+    new PutObjectCommand({
+      Bucket: site.bucket,
+      Key: key,
+      Body: file.buffer,
+      ContentType: file.mimetype,
+      CacheControl: SITE_CACHE_CONTROL,
+    })
+  );
+  return `${site.publicUrl}/${key}`;
+};
+
+/**
+ * Borra una imagen del sitio. Si la URL empieza con STORAGE_SITE_PUBLIC_URL solo toca el bucket público
+ * (y solo keys `site/...`); cualquier otra referencia (imágenes viejas del privado) va al deleteFromR2 de siempre.
+ */
+const deleteSiteImage = async (ref) => {
+  if (!ref) return;
+  const site = siteStorage();
+  if (!site || typeof ref !== "string" || !ref.startsWith(`${site.publicUrl}/`)) return deleteFromR2(ref);
+  // Con el prefijo público nunca se cae al privado: una key inválida simplemente no se borra.
+  const key = siteKeyFromUrl(ref);
+  if (key) await r2Client.send(new DeleteObjectCommand({ Bucket: site.bucket, Key: key }));
+};
+
+/**
+ * URL para mostrar una imagen del sitio: la del bucket público tal cual; cualquier otra (imágenes viejas
+ * o un ambiente sin bucket público) se firma por 6 h. Devuelve null si no se puede resolver.
+ */
+const publicImageUrl = async (ref, { expiresIn = SITE_SIGNED_TTL } = {}) => {
+  if (!ref) return null;
+  if (siteKeyFromUrl(ref)) return ref;
+  try {
+    return await getSignedFileUrl(ref, { expiresIn });
+  } catch {
+    return null;
+  }
+};
+
 module.exports = {
   uploadToR2,
   deleteFromR2,
@@ -145,4 +244,9 @@ module.exports = {
   getSignedFileUrl,
   keyFromStoredUrl,
   BLOCKED_PREFIXES,
+  SITE_IMAGE_MAX_BYTES,
+  validateSiteImage,
+  uploadSiteImage,
+  deleteSiteImage,
+  publicImageUrl,
 };
