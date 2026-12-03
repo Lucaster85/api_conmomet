@@ -297,6 +297,20 @@ async function findWebClient(clientId) {
   return { client, row };
 }
 
+// Obras de "Nuestro trabajo": los `slider` activos de Artículos, en orden, con la URL resuelta. Las viejas del bucket
+// privado salen firmadas por 6 h, más que la regeneración de la landing (5 min): no vencen mientras la página está en
+// caché. Una que no se pueda resolver se omite.
+async function loadWorks() {
+  const rows = await db.Media.findAll({
+    where: { type: "slider", is_active: true },
+    order: [["order", "ASC"], ["created_at", "DESC"]],
+  });
+  const works = await Promise.all(
+    rows.map(async (m) => ({ title: m.title || "", description: m.description || "", image: await publicImageUrl(m.url) }))
+  );
+  return works.filter((w) => w.image);
+}
+
 // ---------------------------------------------------------------- CRUD de servicios y enlaces
 
 async function nextOrder(Model) {
@@ -363,11 +377,12 @@ function listHandlers({ Model, parse, serialize, notFound, onDestroy }) {
 
 module.exports = {
   // GET /public/site — sin auth, solo lo activo. Suma las imágenes de la portada (Media `banner`, FLOWS.md §90
-  // Etapa 4) para que vengan con la página, sin un fetch extra desde el navegador.
+  // Etapa 4) y las obras de "Nuestro trabajo" (Media `slider`, Etapa 7) para que vengan con la página, ya
+  // dibujadas en el HTML, sin un fetch extra desde el navegador.
   publicGet: async (req, res) => {
     try {
-      const [site, hero_images] = await Promise.all([loadSite({ onlyActive: true }), loadHeroImages()]);
-      return res.status(200).json({ data: { ...site, hero_images } });
+      const [site, hero_images, works] = await Promise.all([loadSite({ onlyActive: true }), loadHeroImages(), loadWorks()]);
+      return res.status(200).json({ data: { ...site, hero_images, works } });
     } catch (error) {
       return sendServerError(res, error);
     }

@@ -42,7 +42,22 @@ describe("GET /public/site", () => {
       links: [],
       touched: { services: false, contact_links: false, quick_links: false },
       hero_images: [],
+      works: [],
     });
+  });
+
+  it("devuelve las obras: solo los slider activos, en orden y con la URL resuelta", async () => {
+    await db.Media.create({ type: "slider", title: "Segunda", description: "Silo", url: "https://m.example.com/site/works/b.jpg", order: 2 });
+    await db.Media.create({ type: "slider", url: "https://m.example.com/site/works/a.jpg", order: 1 });
+    await db.Media.create({ type: "slider", title: "Oculta", url: "https://m.example.com/site/works/c.jpg", order: 0, is_active: false });
+    await db.Media.create({ type: "banner", title: "Portada", url: "https://m.example.com/site/hero/d.jpg", order: 0 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.works).toEqual([
+      { title: "", description: "", image: "https://m.example.com/site/works/a.jpg?resuelta" },
+      { title: "Segunda", description: "Silo", image: "https://m.example.com/site/works/b.jpg?resuelta" },
+    ]);
   });
 
   it("devuelve las imágenes de la portada: solo los banner activos, en orden y con la URL resuelta", async () => {
