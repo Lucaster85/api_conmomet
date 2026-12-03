@@ -192,7 +192,7 @@ router.delete("/providers/:id", verifyToken, authPermission, providerController.
 // formatos son libres y cambiarlo rompería flujos. Los errores de multer los traduce el handler final de app.js.
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 5 } });
 
-router.get("/public/media/type/:type", mediaController.getByType);
+router.get("/public/media/type/:type", mediaController.publicGetByType);
 // Contenido editable de la landing (FLOWS.md §86): solo lectura, sin auth ni rate limit — mismo criterio que la
 // anterior. El rate limit y el honeypot de middlewares/publicForm.js son para las públicas que ESCRIBEN.
 router.get("/public/site", siteContentController.publicGet);

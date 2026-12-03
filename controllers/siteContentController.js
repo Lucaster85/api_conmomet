@@ -7,6 +7,7 @@
 // El ABM va bajo /system-settings/site y lo gobierna system_settings_update (sin permiso nuevo). La lectura
 // pública (GET /public/site) es solo de lectura y va sin auth, igual que GET /public/media/type/:type.
 const { sendServerError } = require("../helpers/httpErrors");
+const { publicImageUrl } = require("../helpers/r2Storage");
 const { SITE_ICON_KEYS } = require("../helpers/siteIcons");
 const db = require("../models");
 
@@ -248,6 +249,17 @@ async function loadSite({ onlyActive }) {
   };
 }
 
+// Imágenes del carrusel de la portada: los `banner` activos de Artículos/Portada, en orden, con la URL ya resuelta
+// (pública fija o firmada si es vieja). El título es el texto alternativo. Una que no se pueda resolver se omite.
+async function loadHeroImages() {
+  const rows = await db.Media.findAll({
+    where: { type: "banner", is_active: true },
+    order: [["order", "ASC"], ["created_at", "DESC"]],
+  });
+  const images = await Promise.all(rows.map(async (m) => ({ url: await publicImageUrl(m.url), alt: m.title || "" })));
+  return images.filter((img) => img.url);
+}
+
 // ---------------------------------------------------------------- CRUD de las tres listas
 
 async function nextOrder(Model) {
@@ -312,10 +324,12 @@ function listHandlers({ Model, parse, serialize, notFound }) {
 }
 
 module.exports = {
-  // GET /public/site — sin auth, solo lo activo.
+  // GET /public/site — sin auth, solo lo activo. Suma las imágenes de la portada (Media `banner`, FLOWS.md §90
+  // Etapa 4) para que vengan con la página, sin un fetch extra desde el navegador.
   publicGet: async (req, res) => {
     try {
-      return res.status(200).json({ data: await loadSite({ onlyActive: true }) });
+      const [site, hero_images] = await Promise.all([loadSite({ onlyActive: true }), loadHeroImages()]);
+      return res.status(200).json({ data: { ...site, hero_images } });
     } catch (error) {
       return sendServerError(res, error);
     }

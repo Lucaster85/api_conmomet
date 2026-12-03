@@ -2,6 +2,12 @@
 // Contenido editable del sitio público (ver FLOWS.md §86): textos de bloques, servicios, clientes y enlaces.
 // GET /public/site es público y de solo lectura; el ABM vive bajo /system-settings/site y lo gobierna
 // system_settings_update (sin permiso nuevo).
+// El bucket se mockea: publicImageUrl devuelve la referencia con una marca, para ver que pasó por ahí.
+jest.mock("../../helpers/r2Storage", () => ({
+  ...jest.requireActual("../../helpers/r2Storage"),
+  publicImageUrl: jest.fn(async (ref) => (ref ? `${ref}?resuelta` : null)),
+}));
+
 const db = require("../../models");
 const { createActor, as, request, app } = require("../helpers/auth");
 
@@ -23,7 +29,22 @@ describe("GET /public/site", () => {
       clients: [],
       links: [],
       touched: { services: false, clients: false, contact_links: false, quick_links: false },
+      hero_images: [],
     });
+  });
+
+  it("devuelve las imágenes de la portada: solo los banner activos, en orden y con la URL resuelta", async () => {
+    await db.Media.create({ type: "banner", title: "Segunda", url: "https://m.example.com/site/hero/b.jpg", order: 2 });
+    await db.Media.create({ type: "banner", title: "Primera", url: "https://m.example.com/site/hero/a.jpg", order: 1 });
+    await db.Media.create({ type: "banner", title: "Oculta", url: "https://m.example.com/site/hero/c.jpg", order: 0, is_active: false });
+    await db.Media.create({ type: "slider", title: "Obra", url: "https://m.example.com/site/works/d.jpg", order: 0 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.hero_images).toEqual([
+      { url: "https://m.example.com/site/hero/a.jpg?resuelta", alt: "Primera" },
+      { url: "https://m.example.com/site/hero/b.jpg?resuelta", alt: "Segunda" },
+    ]);
   });
 
   it("marca como tocadas las listas que alguna vez tuvieron filas, aunque estén todas desactivadas", async () => {

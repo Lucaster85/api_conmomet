@@ -43,7 +43,7 @@ describe("POST /media/upload", () => {
   it("una imagen de portada (banner) va a la carpeta hero", async () => {
     const actor = await createActor({ permissions: ["media_write"] });
 
-    await as(actor).post("/media/upload").field("type", "banner").attach("file", Buffer.from("x"), JPG);
+    await as(actor).post("/media/upload").field("type", "banner").field("title", "Silo").attach("file", Buffer.from("x"), JPG);
 
     expect(uploadSiteImage).toHaveBeenCalledWith(expect.anything(), "hero");
   });
@@ -117,7 +117,56 @@ describe("DELETE /media/:id", () => {
   });
 });
 
+describe("Portada (banner): la descripción es el texto alternativo", () => {
+  it("al subir sin descripción responde 400", async () => {
+    const actor = await createActor({ permissions: ["media_write"] });
+
+    const res = await as(actor).post("/media/upload").field("type", "banner").field("title", "  ").attach("file", Buffer.from("x"), JPG);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/descripción de la imagen es obligatoria/);
+    expect(uploadSiteImage).not.toHaveBeenCalled();
+  });
+
+  it("al editar no se puede vaciar", async () => {
+    const actor = await createActor({ permissions: ["media_update"] });
+    const media = await db.Media.create({ type: "banner", title: "Silo", url: `${SITE}/site/hero/a.jpg` });
+
+    const res = await as(actor).put(`/media/${media.id}`).field("title", "");
+
+    expect(res.status).toBe(400);
+    expect((await media.reload()).title).toBe("Silo");
+  });
+});
+
+describe("PUT /media/:id — interruptor Visible", () => {
+  it("is_active llega como texto en el multipart y no pisa los demás campos", async () => {
+    const actor = await createActor({ permissions: ["media_update"] });
+    const media = await db.Media.create({ type: "slider", title: "Silo", description: "Obra", url: `${SITE}/site/works/a.jpg` });
+
+    const res = await as(actor).put(`/media/${media.id}`).field("is_active", "false");
+
+    expect(res.status).toBe(200);
+    await media.reload();
+    expect(media.is_active).toBe(false);
+    expect(media.title).toBe("Silo");
+    expect(media.description).toBe("Obra");
+  });
+});
+
 describe("GET /public/media/type/:type", () => {
+  it("no devuelve los ocultos (el ABM sí los ve)", async () => {
+    const actor = await createActor({ permissions: ["media_read"] });
+    await db.Media.create({ type: "slider", title: "Visible", url: `${SITE}/site/works/a.jpg` });
+    await db.Media.create({ type: "slider", title: "Oculta", url: `${SITE}/site/works/b.jpg`, is_active: false });
+
+    const pub = await request(app).get("/public/media/type/slider");
+    const abm = await as(actor).get("/media/type/slider");
+
+    expect(pub.body.data.map((m) => m.title)).toEqual(["Visible"]);
+    expect(abm.body.data).toHaveLength(2);
+  });
+
   it("resuelve view_url con publicImageUrl y deja url intacta", async () => {
     await db.Media.create({ type: "slider", url: `${SITE}/site/works/a.jpg` });
 
