@@ -1,14 +1,32 @@
 "use strict";
-// Contenido editable del sitio público (ver FLOWS.md §86): textos de bloques, servicios, clientes y enlaces.
+// Contenido editable del sitio público (ver FLOWS.md §86 y §90): textos de bloques, servicios, clientes y enlaces.
 // GET /public/site es público y de solo lectura; el ABM vive bajo /system-settings/site y lo gobierna
 // system_settings_update (sin permiso nuevo).
+// El bucket se mockea: publicImageUrl devuelve la referencia con una marca, para ver que pasó por ahí.
+jest.mock("../../helpers/r2Storage", () => ({
+  ...jest.requireActual("../../helpers/r2Storage"),
+  publicImageUrl: jest.fn(async (ref) => (ref ? `${ref}?resuelta` : null)),
+  uploadSiteImage: jest.fn(async (_file, folder) => `https://m.example.com/site/${folder}/nueva.jpg`),
+  deleteSiteImage: jest.fn(async () => {}),
+}));
+
 const db = require("../../models");
+const { uploadSiteImage, deleteSiteImage } = require("../../helpers/r2Storage");
+
+const JPG = { filename: "foto.jpg", contentType: "image/jpeg" };
 const { createActor, as, request, app } = require("../helpers/auth");
 
 const ADMIN = ["system_settings_update"];
 
 const service = (title, extra = {}) => db.SiteService.create({ title, icon: "crane", bullets: [], ...extra });
-const client = (name, extra = {}) => db.SiteClient.create({ name, short_name: name.slice(0, 3).toUpperCase(), ...extra });
+const { createClient } = require("../factories/budget");
+
+// Cliente real del módulo Clientes y, si se pasa `web`, su ficha web.
+const client = async (razonSocial, web) => {
+  const c = await createClient({ razonSocial });
+  if (web) await db.SiteClient.create({ client_id: c.id, ...web });
+  return c;
+};
 const link = (label, extra = {}) =>
   db.SiteLink.create({ group: "contact", kind: "email", label, value: "a@b.com", icon: "mail", ...extra });
 
@@ -22,8 +40,38 @@ describe("GET /public/site", () => {
       services: [],
       clients: [],
       links: [],
-      touched: { services: false, clients: false, contact_links: false, quick_links: false },
+      touched: { services: false, contact_links: false, quick_links: false },
+      hero_images: [],
+      works: [],
     });
+  });
+
+  it("devuelve las obras: solo los slider activos, en orden y con la URL resuelta", async () => {
+    await db.Media.create({ type: "slider", title: "Segunda", description: "Silo", url: "https://m.example.com/site/works/b.jpg", order: 2 });
+    await db.Media.create({ type: "slider", url: "https://m.example.com/site/works/a.jpg", order: 1 });
+    await db.Media.create({ type: "slider", title: "Oculta", url: "https://m.example.com/site/works/c.jpg", order: 0, is_active: false });
+    await db.Media.create({ type: "banner", title: "Portada", url: "https://m.example.com/site/hero/d.jpg", order: 0 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.works).toEqual([
+      { title: "", description: "", image: "https://m.example.com/site/works/a.jpg?resuelta" },
+      { title: "Segunda", description: "Silo", image: "https://m.example.com/site/works/b.jpg?resuelta" },
+    ]);
+  });
+
+  it("devuelve las imágenes de la portada: solo los banner activos, en orden y con la URL resuelta", async () => {
+    await db.Media.create({ type: "banner", title: "Segunda", url: "https://m.example.com/site/hero/b.jpg", order: 2 });
+    await db.Media.create({ type: "banner", title: "Primera", url: "https://m.example.com/site/hero/a.jpg", order: 1 });
+    await db.Media.create({ type: "banner", title: "Oculta", url: "https://m.example.com/site/hero/c.jpg", order: 0, is_active: false });
+    await db.Media.create({ type: "slider", title: "Obra", url: "https://m.example.com/site/works/d.jpg", order: 0 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.hero_images).toEqual([
+      { url: "https://m.example.com/site/hero/a.jpg?resuelta", alt: "Primera" },
+      { url: "https://m.example.com/site/hero/b.jpg?resuelta", alt: "Segunda" },
+    ]);
   });
 
   it("marca como tocadas las listas que alguna vez tuvieron filas, aunque estén todas desactivadas", async () => {
@@ -33,14 +81,14 @@ describe("GET /public/site", () => {
     const res = await request(app).get("/public/site");
 
     expect(res.body.data.services).toEqual([]);
-    expect(res.body.data.touched).toEqual({ services: true, clients: false, contact_links: false, quick_links: true });
+    expect(res.body.data.touched).toEqual({ services: true, contact_links: false, quick_links: true });
   });
 
   it("no devuelve servicios, clientes ni enlaces inactivos, y respeta el orden", async () => {
     await service("Segundo", { display_order: 2 });
     await service("Primero", { display_order: 1 });
     await service("Apagado", { is_active: false });
-    await client("Oculto", { is_active: false });
+    await client("Oculto S.A.", { is_active: false });
     await link("Viejo", { is_active: false });
 
     const res = await request(app).get("/public/site");
@@ -62,6 +110,16 @@ describe("GET /public/site", () => {
     ]);
   });
 
+  it("cada servicio trae su imagen de fondo resuelta, o null", async () => {
+    await service("Con imagen", { image_url: "https://m.example.com/site/services/a.jpg", display_order: 0 });
+    await service("Sin imagen", { display_order: 1 });
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.services.map((s) => s.image)).toEqual(["https://m.example.com/site/services/a.jpg?resuelta", null]);
+    expect(res.body.data.services[0]).not.toHaveProperty("image_url");
+  });
+
   it("no expone timestamps ni borrados lógicos", async () => {
     const s = await service("Borrado");
     await s.destroy();
@@ -71,7 +129,7 @@ describe("GET /public/site", () => {
 
     expect(res.body.data.services).toHaveLength(1);
     expect(Object.keys(res.body.data.services[0]).sort()).toEqual(
-      ["bullets", "display_order", "icon", "id", "is_active", "text", "title"]
+      ["bullets", "display_order", "icon", "id", "image", "is_active", "text", "title"]
     );
   });
 });
@@ -84,11 +142,49 @@ describe("permisos del ABM del sitio", () => {
     ["PUT", "/system-settings/site/blocks/about", { content: { title: "X" } }],
     ["POST", "/system-settings/site/services", { title: "S", icon: "crane" }],
     ["PUT", "/system-settings/site/services/reorder", { orderedIds: [1] }],
-    ["POST", "/system-settings/site/clients", { name: "Bunge" }],
+    ["GET", "/system-settings/site/clients", undefined],
     ["PUT", "/system-settings/site/clients/reorder", { orderedIds: [1] }],
     ["POST", "/system-settings/site/links", { group: "contact", kind: "email", label: "Mail", value: "a@b.com", icon: "mail" }],
     ["PUT", "/system-settings/site/links/reorder", { orderedIds: [1] }],
   ];
+
+  // Los endpoints de imagen de un servicio necesitan un servicio existente y un multipart.
+  it.each([
+    ["POST", "con system_settings_update", { permissions: ADMIN }, 200],
+    ["POST", "sin el permiso", { permissions: ["users_read"] }, 401],
+    ["POST", "con admin_granted", { role: "admin" }, 200],
+    ["DELETE", "con system_settings_update", { permissions: ADMIN }, 200],
+    ["DELETE", "sin el permiso", { permissions: ["users_read"] }, 401],
+    ["DELETE", "con admin_granted", { role: "admin" }, 200],
+  ])("%s /system-settings/site/services/:id/image %s → %i", async (method, _label, actorSpec, status) => {
+    const actor = await createActor(actorSpec);
+    const s = await service("Con imagen");
+    const url = `/system-settings/site/services/${s.id}/image`;
+    const res =
+      method === "POST" ? await as(actor).post(url).attach("file", Buffer.from("x"), JPG) : await as(actor).delete(url);
+    expect(res.status).toBe(status);
+  });
+
+  // Los de un cliente puntual necesitan un cliente real.
+  it.each([
+    ["PUT", "", { permissions: ADMIN }, 200],
+    ["PUT", "", { permissions: ["users_read"] }, 401],
+    ["PUT", "", { role: "admin" }, 200],
+    ["POST", "/logo", { permissions: ADMIN }, 200],
+    ["POST", "/logo", { permissions: ["users_read"] }, 401],
+    ["POST", "/logo", { role: "admin" }, 200],
+    ["DELETE", "/logo", { permissions: ADMIN }, 200],
+    ["DELETE", "/logo", { permissions: ["users_read"] }, 401],
+    ["DELETE", "/logo", { role: "admin" }, 200],
+  ])("%s /system-settings/site/clients/:clientId%s con %j → %i", async (method, suffix, actorSpec, status) => {
+    const actor = await createActor(actorSpec);
+    const c = await client("Bunge Argentina S.A.");
+    const url = `/system-settings/site/clients/${c.id}${suffix}`;
+    let req = as(actor)[method.toLowerCase()](url);
+    if (method === "PUT") req = req.send({ is_visible: true });
+    if (method === "POST") req = req.attach("file", Buffer.from("x"), { filename: "logo.png", contentType: "image/png" });
+    expect((await req).status).toBe(status);
+  });
 
   it.each(cases)("%s %s: pasa con system_settings_update", async (method, url, body) => {
     const actor = await createActor({ permissions: ADMIN });
@@ -254,40 +350,228 @@ describe("servicios", () => {
   });
 });
 
-describe("clientes", () => {
-  it("arma la sigla del nombre si no viene y la guarda en mayúsculas", async () => {
+describe("imagen de fondo de un servicio", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it("sube la imagen al bucket del sitio, en services, y la devuelve resuelta", async () => {
     const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas");
 
-    const res = await as(actor).post("/system-settings/site/clients").send({ name: "Renova" });
+    const res = await as(actor).post(`/system-settings/site/services/${s.id}/image`).attach("file", Buffer.from("x"), JPG);
 
-    expect(res.status).toBe(201);
-    expect(res.body.data).toMatchObject({ name: "Renova", short_name: "REN", logo_file: null });
+    expect(res.status).toBe(200);
+    expect(uploadSiteImage).toHaveBeenCalledWith(expect.objectContaining({ mimetype: "image/jpeg" }), "services");
+    expect(res.body.data.image).toBe("https://m.example.com/site/services/nueva.jpg?resuelta");
+    expect((await s.reload()).image_url).toBe("https://m.example.com/site/services/nueva.jpg");
+    expect(deleteSiteImage).not.toHaveBeenCalled();
   });
 
-  it("acepta un logo de la carpeta de marca y rechaza nombres con rutas", async () => {
+  it("al reemplazarla borra la anterior", async () => {
     const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
 
-    const ok = await as(actor).post("/system-settings/site/clients").send({ name: "Bunge", short_name: "bun", logo_file: "bunge.png" });
-    const bad = await as(actor).post("/system-settings/site/clients").send({ name: "Mal", logo_file: "../../x.png" });
+    await as(actor).post(`/system-settings/site/services/${s.id}/image`).attach("file", Buffer.from("x"), JPG);
 
-    expect(ok.body.data).toMatchObject({ short_name: "BUN", logo_file: "bunge.png" });
-    expect(bad.status).toBe(400);
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
+    expect((await s.reload()).image_url).toBe("https://m.example.com/site/services/nueva.jpg");
   });
 
-  it("rechaza un cliente sin nombre o con una sigla de más de 8 caracteres", async () => {
+  it("quitarla deja el servicio sin imagen y borra el archivo", async () => {
     const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
 
-    expect((await as(actor).post("/system-settings/site/clients").send({ name: " " })).status).toBe(400);
-    expect((await as(actor).post("/system-settings/site/clients").send({ name: "X", short_name: "DEMASIADO LARGA" })).status).toBe(400);
+    const res = await as(actor).delete(`/system-settings/site/services/${s.id}/image`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.image).toBeNull();
+    expect((await s.reload()).image_url).toBeNull();
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
   });
 
-  it("quitar el logo (vacío) lo deja en null", async () => {
+  it("rechaza un tipo inválido o una imagen de más de 8 MB con 400", async () => {
     const actor = await createActor({ permissions: ADMIN });
-    const c = await client("Bunge", { logo_file: "bunge.png" });
+    const s = await service("Grúas");
+    const url = `/system-settings/site/services/${s.id}/image`;
 
-    const res = await as(actor).put(`/system-settings/site/clients/${c.id}`).send({ logo_file: "" });
+    const svg = await as(actor).post(url).attach("file", Buffer.from("<svg/>"), { filename: "a.svg", contentType: "image/svg+xml" });
+    const big = await as(actor).post(url).attach("file", Buffer.alloc(8 * 1024 * 1024 + 1), JPG);
+    const none = await as(actor).post(url);
 
-    expect(res.body.data.logo_file).toBeNull();
+    expect(svg.status).toBe(400);
+    expect(big.status).toBe(400);
+    expect(none.status).toBe(400);
+    expect(uploadSiteImage).not.toHaveBeenCalled();
+  });
+
+  it("responde 404 si el servicio no existe", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).post("/system-settings/site/services/999/image").attach("file", Buffer.from("x"), JPG)).status).toBe(404);
+    expect((await as(actor).delete("/system-settings/site/services/999/image")).status).toBe(404);
+  });
+
+  it("al eliminar el servicio se borra su imagen", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const s = await service("Grúas", { image_url: "https://m.example.com/site/services/vieja.jpg" });
+
+    await as(actor).delete(`/system-settings/site/services/${s.id}`);
+
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/services/vieja.jpg");
+  });
+});
+
+describe("clientes (listado real)", () => {
+  beforeEach(() => jest.clearAllMocks());
+  const PNG = { filename: "logo.png", contentType: "image/png" };
+
+  it("el listado trae todos los clientes reales, los nuevos ocultos, y no los borrados", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await client("Renova S.A.");
+    await client("Bunge Argentina S.A.", { is_active: true, display_name: "Bunge" });
+    const borrado = await client("Borrado SRL");
+    await borrado.destroy();
+
+    const res = await as(actor).get("/system-settings/site/clients");
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toEqual([
+      expect.objectContaining({ razonSocial: "Bunge Argentina S.A.", display_name: "Bunge", is_visible: true, initials: "BU", logo: null }),
+      expect.objectContaining({ razonSocial: "Renova S.A.", display_name: "", is_visible: false, display_order: null, initials: "RE" }),
+    ]);
+    expect(Object.keys(res.body.data[0]).sort()).toEqual(
+      ["display_name", "display_order", "id", "initials", "is_active", "is_visible", "logo", "razonSocial"]
+    );
+  });
+
+  it("filtra por razón social o nombre para la web, y solo visibles", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await client("Bunge Argentina S.A.", { is_active: true });
+    await client("Renova S.A.", { display_name: "Grupo Renova" });
+    await client("Otro SRL");
+
+    const byName = await as(actor).get("/system-settings/site/clients?search=renova");
+    const byWebName = await as(actor).get("/system-settings/site/clients?search=grupo");
+    const visible = await as(actor).get("/system-settings/site/clients?only_visible=true");
+    const withPercent = await as(actor).get("/system-settings/site/clients?search=%25");
+
+    expect(byName.body.data.map((c) => c.razonSocial)).toEqual(["Renova S.A."]);
+    expect(byWebName.body.data.map((c) => c.razonSocial)).toEqual(["Renova S.A."]);
+    expect(visible.body.data.map((c) => c.razonSocial)).toEqual(["Bunge Argentina S.A."]);
+    expect(withPercent.body.data).toEqual([]);
+  });
+
+  it("PUT crea la ficha la primera vez y la manda al final de los visibles", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    await client("Alfa SA", { is_active: true, display_order: 4 });
+    const b = await client("Beta SA");
+
+    const res = await as(actor).put(`/system-settings/site/clients/${b.id}`).send({ is_visible: true, display_name: "  Beta  " });
+
+    expect(res.status).toBe(200);
+    expect(res.body.data).toMatchObject({ id: b.id, is_visible: true, display_name: "Beta", display_order: 5 });
+    expect(await db.SiteClient.count()).toBe(2);
+  });
+
+  it("vaciar el nombre para la web vuelve a la razón social", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const c = await client("Bunge Argentina S.A.", { display_name: "Bunge", is_active: true });
+
+    await as(actor).put(`/system-settings/site/clients/${c.id}`).send({ display_name: "" });
+    const pub = await request(app).get("/public/site");
+
+    expect(pub.body.data.clients).toEqual([{ name: "Bunge Argentina S.A.", initials: "BA", logo: null }]);
+  });
+
+  it("valida el body y responde 404 con un cliente que no existe o está borrado", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const c = await client("Bunge");
+    const borrado = await client("Borrado");
+    await borrado.destroy();
+
+    expect((await as(actor).put(`/system-settings/site/clients/${c.id}`).send({ is_visible: "si" })).status).toBe(400);
+    expect((await as(actor).put(`/system-settings/site/clients/${c.id}`).send({ display_name: "x".repeat(101) })).status).toBe(400);
+    expect((await as(actor).put("/system-settings/site/clients/999").send({ is_visible: true })).status).toBe(404);
+    expect((await as(actor).put(`/system-settings/site/clients/${borrado.id}`).send({ is_visible: true })).status).toBe(404);
+  });
+
+  it("el público solo devuelve los visibles, en orden, con el nombre y las iniciales; sin los borrados", async () => {
+    await client("Renova S.A.", { is_active: true, display_order: 2 });
+    await client("Bunge Argentina S.A.", { is_active: true, display_order: 1, logo_url: "https://m.example.com/site/clients/b.png" });
+    await client("Oculto SRL", { is_active: false });
+    await client("Sin ficha SA");
+    const borrado = await client("Borrado SA", { is_active: true, display_order: 0 });
+    await borrado.destroy();
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.clients).toEqual([
+      { name: "Bunge Argentina S.A.", initials: "BA", logo: "https://m.example.com/site/clients/b.png?resuelta" },
+      { name: "Renova S.A.", initials: "RE", logo: null },
+    ]);
+  });
+
+  it("un cliente inactivo en el módulo sigue en la web si está visible", async () => {
+    await client("Viejo Cliente SA", { is_active: true }).then((c) => c.update({ is_active: false }));
+
+    const res = await request(app).get("/public/site");
+
+    expect(res.body.data.clients.map((c) => c.name)).toEqual(["Viejo Cliente SA"]);
+  });
+
+  it("reordena solo los visibles, por id de cliente", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const a = await client("A SA", { is_active: true, display_order: 0 });
+    const b = await client("B SA", { is_active: true, display_order: 1 });
+    const h = await client("H SA", { is_active: false, display_order: 7 });
+
+    const res = await as(actor).put("/system-settings/site/clients/reorder").send({ orderedIds: [b.id, a.id, h.id] });
+
+    expect(res.status).toBe(200);
+    const pub = await request(app).get("/public/site");
+    expect(pub.body.data.clients.map((c) => c.name)).toEqual(["B SA", "A SA"]);
+    expect((await db.SiteClient.findOne({ where: { client_id: h.id } })).display_order).toBe(7);
+    expect((await as(actor).put("/system-settings/site/clients/reorder").send({ orderedIds: [] })).status).toBe(400);
+  });
+
+  it("sube el logo (crea la ficha oculta si no tenía), lo reemplaza y lo quita", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const c = await client("Bunge");
+    const url = `/system-settings/site/clients/${c.id}/logo`;
+
+    const first = await as(actor).post(url).attach("file", Buffer.from("x"), PNG);
+    expect(first.status).toBe(200);
+    expect(uploadSiteImage).toHaveBeenCalledWith(expect.objectContaining({ mimetype: "image/png" }), "clients");
+    expect(first.body.data).toMatchObject({ logo: "https://m.example.com/site/clients/nueva.jpg?resuelta", is_visible: false });
+
+    await db.SiteClient.update({ logo_url: "https://m.example.com/site/clients/vieja.png" }, { where: { client_id: c.id } });
+    await as(actor).post(url).attach("file", Buffer.from("x"), PNG);
+    expect(deleteSiteImage).toHaveBeenCalledWith("https://m.example.com/site/clients/vieja.png");
+
+    const removed = await as(actor).delete(url);
+    expect(removed.body.data.logo).toBeNull();
+    expect(deleteSiteImage).toHaveBeenLastCalledWith("https://m.example.com/site/clients/nueva.jpg");
+  });
+
+  it("rechaza un logo SVG o de más de 2 MB, y responde 404 sin cliente", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+    const c = await client("Bunge");
+    const url = `/system-settings/site/clients/${c.id}/logo`;
+
+    const svg = await as(actor).post(url).attach("file", Buffer.from("<svg/>"), { filename: "a.svg", contentType: "image/svg+xml" });
+    const big = await as(actor).post(url).attach("file", Buffer.alloc(2 * 1024 * 1024 + 1), PNG);
+    const missing = await as(actor).post("/system-settings/site/clients/999/logo").attach("file", Buffer.from("x"), PNG);
+
+    expect(svg.status).toBe(400);
+    expect(big.status).toBe(400);
+    expect(big.body.error).toMatch(/2 MB/);
+    expect(missing.status).toBe(404);
+    expect(uploadSiteImage).not.toHaveBeenCalled();
+  });
+
+  it("ya no hay alta ni baja manual de clientes desde el sitio", async () => {
+    const actor = await createActor({ permissions: ADMIN });
+
+    expect((await as(actor).post("/system-settings/site/clients").send({ name: "X" })).status).toBe(404);
   });
 });
 
