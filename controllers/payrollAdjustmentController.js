@@ -1,4 +1,4 @@
-const { PayrollAdjustment, PayrollEntry, PayrollLine } = require('../models');
+const { PayrollAdjustment, PayrollEntry, PayrollLine, Employee, sequelize } = require('../models');
 const { recordAudit } = require('../services/auditLogService');
 const { round2, computeNetAmount, sumAdjustments } = require('../helpers/payrollCalculations');
 
@@ -183,6 +183,117 @@ const payrollAdjustmentController = {
       res.status(200).json(adjustment);
     } catch (error) {
       console.error('Error updating payroll adjustment:', error);
+      res.status(500).json({ message: 'Internal server error' });
+    }
+  },
+
+  // POST /api/payroll-adjustments/bulk-deposits (FLOWS.md §89, Etapa 3)
+  // Carga masiva de "Recibo / Depósito" para varias liquidaciones de una misma quincena. Siempre
+  // AGREGA un depósito nuevo por liquidación (nunca edita el existente) y es todo-o-nada: si una
+  // liquidación no es de la quincena o no está en borrador, no se crea ninguno.
+  bulkDeposits: async (req, res) => {
+    const { pay_period_id, items } = req.body || {};
+    const label = typeof req.body?.label === 'string' ? req.body.label.trim() : '';
+
+    if (!pay_period_id) {
+      return res.status(400).json({ message: 'Falta la quincena.' });
+    }
+    if (!label) {
+      return res.status(400).json({ message: 'La descripción del depósito es obligatoria.' });
+    }
+    if (label.length > 150) {
+      return res.status(400).json({ message: 'La descripción no puede superar los 150 caracteres.' });
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ message: 'No hay depósitos para cargar.' });
+    }
+
+    const seen = new Set();
+    const normalized = [];
+    for (const item of items) {
+      const entryId = Number(item?.payroll_entry_id);
+      const amount = Number(item?.amount);
+      if (!Number.isInteger(entryId) || entryId <= 0) {
+        return res.status(400).json({ message: 'Hay un depósito sin liquidación válida.' });
+      }
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ message: 'Todos los importes tienen que ser mayores a cero.' });
+      }
+      if (seen.has(entryId)) {
+        return res.status(400).json({ message: 'Hay una liquidación repetida en la carga.' });
+      }
+      seen.add(entryId);
+      normalized.push({ payroll_entry_id: entryId, amount: round2(amount) });
+    }
+
+    const t = await sequelize.transaction();
+    try {
+      // FOR UPDATE solo sobre las liquidaciones (sin include, para no bloquear también Employees): si
+      // alguien confirma una en paralelo, espera a que termine la carga. El nombre del empleado se
+      // busca solo para el mensaje de error.
+      const entries = await PayrollEntry.findAll({
+        where: { id: [...seen] },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      const byId = new Map(entries.map((e) => [e.id, e]));
+      const employeeName = async (e) => {
+        const emp = await Employee.findByPk(e.employee_id, { attributes: ['name', 'lastname'], transaction: t });
+        return emp ? `${emp.lastname}, ${emp.name}` : `liquidación #${e.id}`;
+      };
+
+      for (const { payroll_entry_id } of normalized) {
+        const entry = byId.get(payroll_entry_id);
+        if (!entry) {
+          await t.rollback();
+          return res.status(400).json({ message: `La liquidación #${payroll_entry_id} no existe.` });
+        }
+        if (Number(entry.pay_period_id) !== Number(pay_period_id)) {
+          const name = await employeeName(entry);
+          await t.rollback();
+          return res.status(400).json({ message: `La liquidación de ${name} no es de esta quincena.` });
+        }
+        if (entry.status !== 'draft') {
+          const name = await employeeName(entry);
+          await t.rollback();
+          return res.status(400).json({ message: `La liquidación de ${name} ya no está en borrador. Recargá la quincena.` });
+        }
+      }
+
+      let total = 0;
+      for (const { payroll_entry_id, amount } of normalized) {
+        const adjustment = await PayrollAdjustment.create({
+          payroll_entry_id,
+          label,
+          amount,
+          type: 'deposit',
+          is_remunerative: true,
+          is_auto: false,
+          created_by: req.user?.id,
+          updated_by: req.user?.id,
+        }, { transaction: t });
+
+        await recalculateEntry(payroll_entry_id, t);
+
+        await recordAudit({
+          entityType: 'PayrollAdjustment',
+          entityId: adjustment.id,
+          action: 'create',
+          fieldChanged: 'amount',
+          newValue: adjustment.amount,
+          amount: adjustment.amount,
+          context: { payroll_entry_id, label, type: 'deposit', bulk: true },
+          userId: req.user?.id,
+        }, t);
+
+        total += amount;
+      }
+
+      await t.commit();
+      res.status(201).json({ created: normalized.length, total: round2(total) });
+    } catch (error) {
+      if (!t.finished) await t.rollback();
+      console.error('Error in bulk payroll deposits:', error);
       res.status(500).json({ message: 'Internal server error' });
     }
   },
