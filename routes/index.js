@@ -577,6 +577,8 @@ router.delete("/employer-costs/:id", verifyToken, authPermission, employerCostCo
 /* AJUSTES DE LIQUIDACION */
 router.get("/payroll-adjustments", verifyToken, authPermission, payrollAdjustmentController.getAll);
 router.post("/payroll-adjustments", verifyToken, authPermission, payrollAdjustmentController.create);
+// Mismo permiso que cargar un ajuste a mano (primer segmento + POST): payroll_adjustments_write.
+router.post("/payroll-adjustments/bulk-deposits", verifyToken, authPermission, payrollAdjustmentController.bulkDeposits);
 router.put("/payroll-adjustments/:id", verifyToken, authPermission, payrollAdjustmentController.update);
 router.delete("/payroll-adjustments/:id", verifyToken, authPermission, payrollAdjustmentController.delete);
 
