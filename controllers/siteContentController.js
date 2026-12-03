@@ -9,6 +9,7 @@
 const { sendServerError } = require("../helpers/httpErrors");
 const { publicImageUrl, validateSiteImage, uploadSiteImage, deleteSiteImage } = require("../helpers/r2Storage");
 const { SITE_ICON_KEYS } = require("../helpers/siteIcons");
+const { Op } = require("sequelize");
 const db = require("../models");
 
 // ---------------------------------------------------------------- validación
@@ -63,7 +64,6 @@ const LINK_GROUPS = ["contact", "quick"];
 const LINK_KINDS = ["whatsapp", "phone", "email", "address", "url", "internal"];
 const DIGITS_RE = /^\+?[0-9]{6,20}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const LOGO_FILE_RE = /^[a-z0-9-]+\.(jpg|jpeg|png|svg|webp)$/;
 
 // Teléfonos y WhatsApp se aceptan "como se escriben" (con espacios, guiones, paréntesis) y se guardan solo con dígitos.
 function normalizeLinkValue(kind, raw) {
@@ -139,34 +139,6 @@ function parseService(body, existing) {
   return { values };
 }
 
-function parseClient(body, existing) {
-  const values = {};
-  if (!existing || body.name !== undefined) {
-    const name = str(body.name);
-    if (!name) return { error: "El nombre del cliente es obligatorio." };
-    if (name.length > 100) return { error: "El nombre no puede superar los 100 caracteres." };
-    values.name = name;
-  }
-  if (body.short_name !== undefined || !existing) {
-    const short = str(body.short_name) || str(body.name ?? existing?.name).slice(0, 3);
-    if (short.length > 8) return { error: "La sigla no puede superar los 8 caracteres." };
-    values.short_name = short.toUpperCase();
-  }
-  if (body.logo_file !== undefined) {
-    const file = str(body.logo_file);
-    if (file && !LOGO_FILE_RE.test(file)) {
-      return { error: "El archivo del logo debe estar en minúsculas, con números y guiones, y terminar en .jpg, .png, .svg o .webp." };
-    }
-    values.logo_file = file || null;
-  }
-  if (body.is_active !== undefined) {
-    const error = activeError(body.is_active);
-    if (error) return { error };
-    values.is_active = body.is_active;
-  }
-  return { values };
-}
-
 function parseLink(body, existing) {
   const values = {};
   if (!existing || body.group !== undefined) {
@@ -213,10 +185,57 @@ const serializeService = (s) => ({
   id: s.id, title: s.title, text: s.text || "", bullets: s.bullets || [], icon: s.icon,
   display_order: s.display_order, is_active: s.is_active,
 });
-const serializeClient = (c) => ({
-  id: c.id, name: c.name, short_name: c.short_name, logo_file: c.logo_file ?? null,
-  display_order: c.display_order, is_active: c.is_active,
-});
+// Palabras que no cuentan para las iniciales: formas societarias y conectores ("Bunge Argentina S.A." → "BA").
+const NON_SIGNIFICANT = new Set([
+  "SA", "SRL", "SAS", "SAU", "SACI", "SAIC", "SACIF", "SAICF", "SCA", "SC", "SH", "SE", "SAPEM", "LTDA", "CIA", "INC", "LLC",
+  "Y", "E", "DE", "DEL", "LA", "LAS", "LOS", "EL", "THE", "AND", "OF",
+]);
+
+/** Iniciales del círculo de un cliente sin logo: primera letra de las dos primeras palabras significativas. */
+function clientInitials(name) {
+  const words = String(name || "")
+    .replace(/\./g, "")
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean)
+    .filter((w) => !NON_SIGNIFICANT.has(w.toUpperCase()));
+  if (words.length === 0) return String(name || "?").trim().slice(0, 2).toUpperCase() || "?";
+  // Una sola palabra: sus dos primeras letras ("Renova" → "RE"), una sola letra queda pobre en el círculo.
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return (words[0][0] + words[1][0]).toUpperCase();
+}
+
+/** Nombre que se muestra en la web: el "nombre para la web" o, si está vacío, la razón social. */
+const webName = (siteClient, client) => siteClient?.display_name || client.razonSocial;
+
+// Fila del ABM: el cliente real (solo los campos que hacen falta, como un /lookup) + su ficha web.
+async function serializeAdminClient(client, siteClient) {
+  return {
+    id: client.id,
+    razonSocial: client.razonSocial,
+    is_active: client.is_active,
+    display_name: siteClient?.display_name || "",
+    logo: siteClient?.logo_url ? await publicImageUrl(siteClient.logo_url) : null,
+    is_visible: siteClient?.is_active === true,
+    display_order: siteClient?.display_order ?? null,
+    initials: clientInitials(webName(siteClient, client)),
+  };
+}
+
+// Lo que ve la web: solo los visibles cuyo cliente no esté borrado, en orden. Que el cliente esté inactivo en el
+// módulo no lo oculta (un cliente viejo puede seguir siendo referencia): lo decide el switch.
+async function loadPublicClients() {
+  const rows = await db.SiteClient.findAll({
+    where: { is_active: true },
+    include: [{ model: db.Client, as: "client", attributes: ["id", "razonSocial"], required: true }],
+    order: ORDER,
+  });
+  return Promise.all(
+    rows.map(async (row) => {
+      const name = webName(row, row.client);
+      return { name, initials: clientInitials(name), logo: row.logo_url ? await publicImageUrl(row.logo_url) : null };
+    })
+  );
+}
 const serializeLink = (l) => ({
   id: l.id, group: l.group, kind: l.kind, label: l.label, value: l.value, icon: l.icon,
   display_order: l.display_order, is_active: l.is_active,
@@ -233,7 +252,7 @@ async function loadSite({ onlyActive }) {
   const [blocks, services, clients, links] = await Promise.all([
     db.SiteBlockText.findAll({ order: [["block_type", "ASC"]] }),
     db.SiteService.findAll({ order: ORDER }),
-    db.SiteClient.findAll({ order: ORDER }),
+    loadPublicClients(),
     db.SiteLink.findAll({ order: ORDER }),
   ]);
   const visible = (rows) => (onlyActive ? rows.filter((r) => r.is_active) : rows);
@@ -241,13 +260,13 @@ async function loadSite({ onlyActive }) {
     // Los bloques ocultos se devuelven con is_visible=false: el frontend necesita saberlo para sacarlos del menú.
     blocks: blocks.map(serializeBlock),
     services: await Promise.all(visible(services).map(withServiceImage)),
-    clients: visible(clients).map(serializeClient),
+    // Clientes reales visibles, ya listos para la web (§90 Etapa 6). El ABM los edita con GET /site/clients.
+    clients,
     links: visible(links).map(serializeLink),
     // ¿Alguna vez se cargó algo, aunque hoy esté todo desactivado? El sitio usa la lista de la base solo si sí:
     // sin filas manda el manifiesto, pero desactivar todo tiene que ocultar la sección, no volver al archivo.
     touched: {
       services: services.length > 0,
-      clients: clients.length > 0,
       contact_links: links.some((l) => l.group === "contact"),
       quick_links: links.some((l) => l.group === "quick"),
     },
@@ -265,7 +284,20 @@ async function loadHeroImages() {
   return images.filter((img) => img.url);
 }
 
-// ---------------------------------------------------------------- CRUD de las tres listas
+const LOGO_MAX_BYTES = 2 * 1024 * 1024;
+
+/** El cliente real (no borrado) y su ficha web, si tiene. `client` null = 404. */
+async function findWebClient(clientId) {
+  const id = Number(clientId);
+  if (!Number.isInteger(id) || id <= 0) return { client: null, row: null };
+  const [client, row] = await Promise.all([
+    db.Client.findByPk(id, { attributes: ["id", "razonSocial", "is_active"] }),
+    db.SiteClient.findOne({ where: { client_id: id } }),
+  ]);
+  return { client, row };
+}
+
+// ---------------------------------------------------------------- CRUD de servicios y enlaces
 
 async function nextOrder(Model) {
   const max = await Model.max("display_order");
@@ -424,6 +456,124 @@ module.exports = {
       }
     },
   },
-  clients: listHandlers({ Model: db.SiteClient, parse: parseClient, serialize: serializeClient, notFound: "Cliente no encontrado." }),
+  // Clientes de la web = el listado real del módulo Clientes con su ficha web (§90 Etapa 6). No se crean ni se
+  // borran clientes desde acá: solo se muestran u ocultan, se les pone nombre para la web y logo.
+  clients: {
+    // GET /system-settings/site/clients — todos los clientes reales no borrados, con su ficha (o los valores de
+    // "oculto" si no tienen). Solo los campos que usa la pestaña: no abre el módulo Clientes ni pide su permiso.
+    // Filtros server-side (regla de ListFilters del frontend): `search` busca en la razón social y en el nombre para
+    // la web; `only_visible=true` deja solo los que se ven en el sitio.
+    list: async (req, res) => {
+      try {
+        const search = str(req.query.search).slice(0, 100);
+        const onlyVisible = req.query.only_visible === "true";
+        const siteRows = await db.SiteClient.findAll();
+
+        const where = {};
+        if (search) {
+          const like = `%${search.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+          const byWebName = siteRows.filter((r) => r.display_name && r.display_name.toLowerCase().includes(search.toLowerCase()));
+          where[Op.or] = [{ razonSocial: { [Op.like]: like } }, { id: byWebName.map((r) => r.client_id) }];
+        }
+        if (onlyVisible) where.id = siteRows.filter((r) => r.is_active).map((r) => r.client_id);
+
+        const clients = await db.Client.findAll({
+          attributes: ["id", "razonSocial", "is_active"],
+          where,
+          order: [["razonSocial", "ASC"], ["id", "ASC"]],
+        });
+        const byClient = new Map(siteRows.map((row) => [row.client_id, row]));
+        const data = await Promise.all(clients.map((c) => serializeAdminClient(c, byClient.get(c.id))));
+        return res.status(200).json({ data });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+
+    // PUT /system-settings/site/clients/:clientId — { display_name?, is_visible? }. Crea la ficha si no existe. Al
+    // prenderlo va al final de los visibles.
+    update: async (req, res) => {
+      try {
+        const { display_name, is_visible } = req.body || {};
+        const values = {};
+        if (display_name !== undefined) {
+          if (display_name !== null && typeof display_name !== "string") {
+            return res.status(400).json({ error: "El nombre para la web debe ser texto." });
+          }
+          const name = str(display_name);
+          if (name.length > 100) return res.status(400).json({ error: "El nombre para la web no puede superar los 100 caracteres." });
+          values.display_name = name || null;
+        }
+        if (is_visible !== undefined) {
+          if (typeof is_visible !== "boolean") return res.status(400).json({ error: "is_visible debe ser verdadero o falso." });
+          values.is_active = is_visible;
+        }
+
+        const { client, row } = await findWebClient(req.params.clientId);
+        if (!client) return res.status(404).json({ error: "Cliente no encontrado." });
+        if (values.is_active && !row?.is_active) values.display_order = await nextOrder(db.SiteClient);
+
+        const saved = row ? await row.update(values) : await db.SiteClient.create({ client_id: client.id, ...values });
+        return res.status(200).json({ data: await serializeAdminClient(client, saved) });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+
+    // POST /system-settings/site/clients/:clientId/logo (multipart `file`) — PNG, JPG o WebP de hasta 2 MB. Sube la
+    // nueva, guarda y recién después borra la anterior.
+    uploadLogo: async (req, res) => {
+      try {
+        const { client, row } = await findWebClient(req.params.clientId);
+        if (!client) return res.status(404).json({ error: "Cliente no encontrado." });
+        const error = validateSiteImage(req.file, { maxBytes: LOGO_MAX_BYTES });
+        if (error) return res.status(400).json({ error });
+
+        const logo_url = await uploadSiteImage(req.file, "clients");
+        const previous = row?.logo_url;
+        const saved = row ? await row.update({ logo_url }) : await db.SiteClient.create({ client_id: client.id, logo_url });
+        if (previous) await deleteSiteImage(previous);
+        return res.status(200).json({ data: await serializeAdminClient(client, saved) });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+
+    // DELETE /system-settings/site/clients/:clientId/logo — vuelve al círculo con las iniciales.
+    removeLogo: async (req, res) => {
+      try {
+        const { client, row } = await findWebClient(req.params.clientId);
+        if (!client) return res.status(404).json({ error: "Cliente no encontrado." });
+        const previous = row?.logo_url;
+        if (previous) {
+          await row.update({ logo_url: null });
+          await deleteSiteImage(previous);
+        }
+        return res.status(200).json({ data: await serializeAdminClient(client, row) });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+
+    // PUT /system-settings/site/clients/reorder — { orderedIds } con ids de CLIENTES, solo los visibles.
+    reorder: async (req, res) => {
+      const { orderedIds } = req.body || {};
+      if (!Array.isArray(orderedIds) || orderedIds.length === 0 || !orderedIds.every((id) => Number.isInteger(id) && id > 0)) {
+        return res.status(400).json({ error: "orderedIds debe ser un array de ids con al menos un elemento." });
+      }
+      try {
+        await db.sequelize.transaction(async (transaction) => {
+          await Promise.all(
+            orderedIds.map((clientId, index) =>
+              db.SiteClient.update({ display_order: index }, { where: { client_id: clientId, is_active: true }, transaction })
+            )
+          );
+        });
+        return res.status(200).json({ message: "Orden actualizado correctamente." });
+      } catch (err) {
+        return sendServerError(res, err);
+      }
+    },
+  },
   links: listHandlers({ Model: db.SiteLink, parse: parseLink, serialize: serializeLink, notFound: "Enlace no encontrado." }),
 };
