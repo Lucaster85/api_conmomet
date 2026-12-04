@@ -9,9 +9,10 @@ const { getCurrentAdditionalBudget, syncAdditionalBudget } = require("../service
 const { sumConsumedHoursByType, buildHourBuckets } = require("../services/projectHoursService");
 
 /**
- * PC del cliente de cada proyecto (FLOWS.md §87): `{ id, number, client_quote_number }` por project_id,
+ * PC del cliente de cada proyecto (FLOWS.md §87): `{ id, number, client_quote_number, files }` por project_id,
  * en una sola query para todo el listado. No se gatea por budgets_read: el N° de cotización no es un
- * precio, es lo que se usa en obra para hablar con el cliente.
+ * precio, es lo que se usa en obra para hablar con el cliente. Lo mismo el pliego (`files`, §91): es la
+ * especificación técnica del cliente, sin precios.
  *
  * Si un proyecto tiene más de un presupuesto con PC se toma el más reciente no rechazado (y si todos
  * están rechazados, el más reciente). "Vincular a un proyecto existente" carga project_id desde el alta
@@ -23,12 +24,25 @@ async function quoteRequestsByProjectId(projectIds) {
   const budgets = await db.Budget.findAll({
     where: { project_id: { [Op.in]: projectIds }, quote_request_id: { [Op.ne]: null } },
     attributes: ["id", "project_id", "status"],
-    include: [{ model: db.QuoteRequest, as: "quoteRequest", attributes: ["id", "number", "client_quote_number"], required: true }],
-    order: [["id", "DESC"]],
+    include: [{
+      model: db.QuoteRequest, as: "quoteRequest", attributes: ["id", "number", "client_quote_number"], required: true,
+      // Pliego de la PC (FLOWS.md §91): los archivos se abren con el visor desde el listado y el detalle.
+      include: [{ model: db.QuoteRequestFile, as: "files", attributes: ["id", "file_url", "file_name", "mime_type"], required: false }],
+    }],
+    order: [
+      ["id", "DESC"],
+      [{ model: db.QuoteRequest, as: "quoteRequest" }, { model: db.QuoteRequestFile, as: "files" }, "id", "ASC"],
+    ],
   });
   const fallback = new Map();
   for (const b of budgets) {
-    const qr = { id: b.quoteRequest.id, number: b.quoteRequest.number, client_quote_number: b.quoteRequest.client_quote_number };
+    const qrModel = b.quoteRequest;
+    const qr = {
+      id: qrModel.id,
+      number: qrModel.number,
+      client_quote_number: qrModel.client_quote_number,
+      files: (qrModel.files || []).map((f) => ({ id: f.id, file_url: f.file_url, file_name: f.file_name, mime_type: f.mime_type })),
+    };
     if (b.status === "rejected") {
       if (!fallback.has(b.project_id)) fallback.set(b.project_id, qr);
     } else if (!result.has(b.project_id)) {
