@@ -2,7 +2,7 @@
 // N° de cotización del cliente en Proyectos (FLOWS.md §87): GET /projects y GET /projects/:id suman
 // `quote_request: { id, number, client_quote_number } | null` (la PC del presupuesto del proyecto), sin
 // gatear por budgets_read. La búsqueda `q` encuentra además por QuoteRequest.client_quote_number y por
-// Budget.client_budget_number (§79).
+// Budget.client_budget_number (§79). Desde §91 `quote_request.files` trae el pliego de la PC.
 const db = require("../../models");
 const { createActor, as } = require("../helpers/auth");
 const { createClient, createBudget } = require("../factories/budget");
@@ -37,6 +37,18 @@ async function fixture(actor, { qrOverrides = {}, budgetOverrides = {} } = {}) {
     project_id: project.id, quote_request_id: qr.id, ...budgetOverrides,
   });
   return { client, project, qr, budget };
+}
+
+async function fileFor(actor, qr, name) {
+  return db.QuoteRequestFile.create({
+    quote_request_id: qr.id,
+    file_url: `https://bucket.test/quote-requests/${qr.id}/${name}`,
+    file_key: `quote-requests/${qr.id}/${name}`,
+    file_name: name,
+    mime_type: name.endsWith(".pdf") ? "application/pdf" : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    size_bytes: 1234,
+    uploaded_by: actor.user.id,
+  });
 }
 
 const search = (actor, q) => as(actor).get(`/projects?q=${encodeURIComponent(q)}`);
@@ -117,7 +129,7 @@ describe("GET /projects — quote_request en cada fila", () => {
     const res = await as(actor).get("/projects");
 
     const row = res.body.data.find((p) => p.id === project.id);
-    expect(row.quote_request).toEqual({ id: qr.id, number: qr.number, client_quote_number: qr.client_quote_number });
+    expect(row.quote_request).toEqual({ id: qr.id, number: qr.number, client_quote_number: qr.client_quote_number, files: [] });
     expect(row.budget).toBeNull();
     expect(res.body.data.find((p) => p.id === sinPc.id).quote_request).toBeNull();
   });
@@ -153,7 +165,7 @@ describe("GET /projects/:id — quote_request en el detalle", () => {
     const res = await as(actor).get(`/projects/${project.id}`);
 
     expect(res.status).toBe(200);
-    expect(res.body.data.quote_request).toEqual({ id: qr.id, number: qr.number, client_quote_number: qr.client_quote_number });
+    expect(res.body.data.quote_request).toEqual({ id: qr.id, number: qr.number, client_quote_number: qr.client_quote_number, files: [] });
   });
 
   it("un proyecto sin PC devuelve null", async () => {
@@ -175,5 +187,58 @@ describe("GET /projects/:id — quote_request en el detalle", () => {
     const res = await as(actor).get(`/projects/${additional.id}`);
 
     expect(res.body.data.quote_request).toBeNull();
+  });
+});
+
+describe("quote_request.files — pliego de la PC (§91)", () => {
+  it("el listado trae todos los archivos de la PC, en orden de carga", async () => {
+    const actor = await createActor({ permissions: ["projects_read"] });
+    const { project, qr } = await fixture(actor);
+    const pdf = await fileFor(actor, qr, "pliego.pdf");
+    const xlsx = await fileFor(actor, qr, "computo.xlsx");
+
+    const res = await as(actor).get("/projects");
+
+    const row = res.body.data.find((p) => p.id === project.id);
+    expect(row.quote_request.files).toEqual([
+      { id: pdf.id, file_url: pdf.file_url, file_name: "pliego.pdf", mime_type: "application/pdf" },
+      { id: xlsx.id, file_url: xlsx.file_url, file_name: "computo.xlsx", mime_type: xlsx.mime_type },
+    ]);
+  });
+
+  it("el detalle trae los archivos sin budgets_read ni quote_requests_read", async () => {
+    const actor = await createActor({ permissions: ["projects_read"] });
+    const { project, qr } = await fixture(actor);
+    const pdf = await fileFor(actor, qr, "pliego.pdf");
+
+    const res = await as(actor).get(`/projects/${project.id}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.quote_request.files.map((f) => f.id)).toEqual([pdf.id]);
+  });
+
+  it("un archivo borrado no aparece", async () => {
+    const actor = await createActor({ permissions: ["projects_read"] });
+    const { project, qr } = await fixture(actor);
+    const keep = await fileFor(actor, qr, "pliego.pdf");
+    const gone = await fileFor(actor, qr, "viejo.pdf");
+    await gone.destroy();
+
+    const res = await as(actor).get(`/projects/${project.id}`);
+
+    expect(res.body.data.quote_request.files.map((f) => f.id)).toEqual([keep.id]);
+  });
+
+  it("los archivos son los de la PC elegida, no los de una PC rechazada", async () => {
+    const actor = await createActor({ permissions: ["projects_read"] });
+    const { client, project, qr } = await fixture(actor);
+    const own = await fileFor(actor, qr, "pliego.pdf");
+    const qrRechazada = await quoteRequestFor(actor, client);
+    await fileFor(actor, qrRechazada, "otro.pdf");
+    await createBudget({ clientId: client.id, createdBy: actor.user.id, status: "rejected", project_id: project.id, quote_request_id: qrRechazada.id });
+
+    const res = await as(actor).get("/projects");
+
+    expect(res.body.data.find((p) => p.id === project.id).quote_request.files.map((f) => f.id)).toEqual([own.id]);
   });
 });
