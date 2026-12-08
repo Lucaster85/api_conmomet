@@ -5,6 +5,7 @@
 // de Quincenas.
 const db = require("../models");
 const { recordAudit } = require("./auditLogService");
+const { round2 } = require("../helpers/payrollCalculations");
 const { revertLoanInstallments, rebuildCarryover, LoanCarryoverError } = require("./loanCarryover");
 const { findTerminationOfEntry } = require("./finalPayrollService");
 
@@ -74,6 +75,29 @@ async function discardDraftEntry(entry, { userId, trigger, transaction } = {}) {
     revertedInstallments += reverted;
   }
 
+  // Pagos cargados a mano en esta liquidación (préstamos a discreción, POST /loan-payments): al
+  // borrarlos hay que devolver el saldo, porque el descuento nunca llega a hacerse.
+  const manualPayments = await db.LoanPayment.findAll({
+    where: { payroll_entry_id: entry.id, loan_installment_id: null },
+    transaction,
+  });
+  const manualByLoan = new Map();
+  for (const payment of manualPayments) {
+    manualByLoan.set(payment.loan_id, round2((manualByLoan.get(payment.loan_id) || 0) + Number(payment.amount)));
+  }
+  for (const [loanId, amount] of manualByLoan) {
+    // La misma instancia si también tenía cuotas: con otra, un `update` del saldo pisaría al anterior.
+    const loan = byLoan.get(loanId)?.loan || (await db.Loan.findByPk(loanId, { transaction }));
+    if (loan.status === "cancelled") continue;
+    await loan.update(
+      {
+        remaining_balance: round2(Number(loan.remaining_balance) + amount),
+        status: loan.status === "completed" ? "active" : loan.status,
+      },
+      { transaction }
+    );
+  }
+
   // Va después de desvincular las cuotas: LoanInstallment.loan_payment_id es la FK que las ata.
   await db.LoanPayment.destroy({ where: { payroll_entry_id: entry.id }, transaction });
 
@@ -112,6 +136,7 @@ async function discardDraftEntry(entry, { userId, trigger, transaction } = {}) {
         net_amount: entry.net_amount,
         reverted_installments: revertedInstallments,
         restored_loans: revertedLoans.length,
+        reverted_manual_payments: manualPayments.length,
         unlinked_advances: unlinkedAdvances,
         trigger,
       },

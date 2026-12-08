@@ -151,6 +151,14 @@ const loanPaymentController = {
         await transaction.rollback();
         return res.status(404).json({ message: 'Loan payment not found' });
       }
+      // El pago de una cuota no se borra suelto: dejaría la cuota como cobrada, le sumaría al saldo
+      // también el interés y la liquidación seguiría mostrando el descuento (FLOWS.md §92).
+      if (payment.loan_installment_id) {
+        await transaction.rollback();
+        return res.status(400).json({
+          message: 'No se puede borrar el pago de una cuota. Para deshacerlo, cambiá la cuota en la liquidación o eliminá el borrador.',
+        });
+      }
 
       const loan = await Loan.findByPk(payment.loan_id, { transaction });
 
