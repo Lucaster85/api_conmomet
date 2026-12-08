@@ -175,6 +175,19 @@ module.exports = {
                         // Solo lo que ve el empleado: sin is_remunerative ni ningún dato interno del
                         // cálculo del aguinaldo (PLAN_SAC.md §6.3).
                         attributes: ['id', 'label', 'amount', 'type']
+                    },
+                    {
+                        // La línea de préstamo del recibo. Sin el motivo ni quién cambió la cuota.
+                        model: db.LoanInstallment,
+                        as: 'loanInstallments',
+                        attributes: [
+                            'id', 'loan_id', 'installment_number', 'kind', 'status',
+                            'principal_amount', 'interest_amount', 'total_amount', 'paid_amount', 'carried_amount'
+                        ],
+                        include: [
+                            { model: db.Loan, as: 'loan', attributes: ['id', 'currency', 'num_installments'] },
+                            { model: db.LoanPayment, as: 'payment', attributes: ['id', 'exchange_rate', 'amount_ars', 'date'] }
+                        ]
                     }
                 ],
                 order: [['created_at', 'DESC']]
@@ -273,8 +286,30 @@ module.exports = {
             const employee = await getMyEmployee(req.user.id);
             if (!employee) return res.status(403).json({ error: "No tenés un legajo de empleado vinculado." });
 
+            // Con el plan de cuotas y los intereses por postergación, sin motivos internos ni
+            // nombres de quien los cargó (FLOWS.md §92).
             const loans = await db.Loan.findAll({
                 where: { employee_id: employee.id },
+                include: [
+                    {
+                        model: db.LoanInstallment,
+                        as: 'installments',
+                        separate: true,
+                        order: [['installment_number', 'ASC']],
+                        attributes: [
+                            'id', 'loan_id', 'installment_number', 'kind', 'status', 'due_year', 'due_month',
+                            'due_period_type', 'total_amount', 'paid_amount', 'carried_amount'
+                        ]
+                    },
+                    {
+                        model: db.LoanInterestApplication,
+                        as: 'interestApplications',
+                        separate: true,
+                        order: [['applied_at', 'ASC']],
+                        where: { status: 'active' },
+                        attributes: ['id', 'loan_id', 'applied_at', 'interest_amount', 'base_type', 'status']
+                    }
+                ],
                 order: [['created_at', 'DESC']]
             });
 

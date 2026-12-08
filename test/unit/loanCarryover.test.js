@@ -212,3 +212,32 @@ describe("previewLoanSettlement con saldos postergados", () => {
     expect(preview.interest_waived_total).toBe(1000);
   });
 });
+
+describe("buildCarryoverQueue con intereses aplicados", () => {
+  const interest = (id, amount, extra = {}) => ({
+    id, interest_amount: amount, base_type: "fixed_amount", status: "active", createdAt: "2026-04-01", ...extra,
+  });
+  const deferred = (number, month, at) => ({ ...planned(number, [2026, month, "first_half"], { paid: 0 }), adjusted_at: at });
+
+  it("suma el interés al final de lo postergado, como interés y sin capital", () => {
+    const queue = buildCarryoverQueue({ loan: loan(), installments: [deferred(1, 3, "2026-03-15")], interestApplications: [interest(1, 500)] });
+
+    expect(queue.map((r) => [r.principal_amount, r.interest_amount])).toEqual([[10000, 0], [0, 500]]);
+  });
+
+  it("ordena por fecha: lo postergado después del interés va a continuación", () => {
+    const installments = [deferred(1, 3, "2026-03-15"), deferred(2, 4, "2026-04-15")];
+
+    const queue = buildCarryoverQueue({ loan: loan(), installments, interestApplications: [interest(1, 4000)] });
+
+    expect(queue.map((r) => [r.principal_amount, r.interest_amount])).toEqual([[10000, 0], [6000, 4000], [4000, 0]]);
+  });
+
+  it("ignora los intereses anulados y los de préstamos a discreción", () => {
+    const applications = [interest(1, 500, { status: "cancelled" }), interest(2, 700, { base_type: "remaining_balance" })];
+
+    const queue = buildCarryoverQueue({ loan: loan(), installments: [deferred(1, 3, "2026-03-15")], interestApplications: applications });
+
+    expect(totals(queue)).toEqual([10000]);
+  });
+});

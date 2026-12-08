@@ -593,6 +593,7 @@ router.put("/loans/:id/reject", verifyToken, authPermission, loanController.reje
 router.put("/loans/:id/reschedule", verifyToken, authPermission, loanController.reschedule);
 router.put("/loans/:id/cancel", verifyToken, authPermission, loanController.cancel);
 router.post("/loans/:id/apply-interest", verifyToken, authPermission, loanController.applyInterest);
+router.put("/loans/:id/interest-applications/:appId/cancel", verifyToken, authPermission, loanController.cancelInterest);
 router.post("/loans/:id/settle", verifyToken, authPermission, loanController.settle);
 
 /* FACTURACIÓN */
