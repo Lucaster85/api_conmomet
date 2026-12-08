@@ -171,3 +171,80 @@ describe("DELETE /payroll/:id", () => {
     expect((await deleteDraft(admin, entry.id)).status).toBe(200);
   });
 });
+
+describe("DELETE /payroll/:id con pagos manuales de préstamos a discreción", () => {
+  const createDiscretionaryLoan = (employee, overrides = {}) =>
+    db.Loan.create({
+      employee_id: employee.id, plan_type: "discretionary", currency: "ARS", amount: 100000,
+      remaining_balance: 30000, start_date: "2026-01-10", status: "active",
+      ...overrides,
+    });
+
+  // El pago se registra por el endpoint real, que es el que baja el saldo (modal de la liquidación).
+  async function payFromPayroll(loan, entry, amount, extra = {}) {
+    const actor = await createActor({ permissions: ["loan_payments_write"] });
+    const res = await as(actor).post("/loan-payments")
+      .send({ loan_id: loan.id, payroll_entry_id: entry.id, amount, date: "2026-10-15", ...extra });
+    expect(res.status).toBe(201);
+  }
+
+  async function setup() {
+    const employee = await createEmployee();
+    const entry = await createEntry(employee, await createPeriod(), { gross_amount: 80000, net_amount: 80000 });
+    return { employee, entry, actor: await createActor({ permissions: ["payroll_write"] }) };
+  }
+
+  const balanceOf = async (loan) => Number((await loan.reload()).remaining_balance);
+
+  it("devuelve al préstamo lo que se había descontado a mano", async () => {
+    const { employee, entry, actor } = await setup();
+    const loan = await createDiscretionaryLoan(employee);
+    await payFromPayroll(loan, entry, 12000);
+    expect(await balanceOf(loan)).toBe(18000);
+
+    const res = await deleteDraft(actor, entry.id);
+
+    expect(res.status).toBe(200);
+    expect(await balanceOf(loan)).toBe(30000);
+    await expect(db.LoanPayment.count({ where: { loan_id: loan.id } })).resolves.toBe(0);
+  });
+
+  it("reactiva un préstamo que el pago descartado había dado por terminado", async () => {
+    const { employee, entry, actor } = await setup();
+    const loan = await createDiscretionaryLoan(employee);
+    await payFromPayroll(loan, entry, 30000);
+    expect((await loan.reload()).status).toBe("completed");
+
+    await deleteDraft(actor, entry.id);
+
+    expect(await balanceOf(loan)).toBe(30000);
+    expect(loan.status).toBe("active");
+  });
+
+  it("suma varios pagos del mismo préstamo y devuelve los de uno en dólares en dólares", async () => {
+    const { employee, entry, actor } = await setup();
+    const pesos = await createDiscretionaryLoan(employee);
+    const dollars = await createDiscretionaryLoan(employee, { currency: "USD", amount: 500, remaining_balance: 300 });
+    await payFromPayroll(pesos, entry, 5000);
+    await payFromPayroll(pesos, entry, 7000);
+    await payFromPayroll(dollars, entry, 100, { exchange_rate: 1500 });
+
+    await deleteDraft(actor, entry.id);
+
+    expect(await balanceOf(pesos)).toBe(30000);
+    expect(await balanceOf(dollars)).toBe(300);
+  });
+
+  it("no toca los pagos manuales cargados en otra liquidación", async () => {
+    const { employee, entry, actor } = await setup();
+    const loan = await createDiscretionaryLoan(employee);
+    const other = await createEntry(employee, await createPeriod({ start_date: "2026-09-16", end_date: "2026-09-30", type: "second_half", month: 9 }), { gross_amount: 80000, net_amount: 80000 });
+    await payFromPayroll(loan, other, 4000);
+    await payFromPayroll(loan, entry, 6000);
+
+    await deleteDraft(actor, entry.id);
+
+    expect(await balanceOf(loan)).toBe(26000);
+    await expect(db.LoanPayment.count({ where: { loan_id: loan.id } })).resolves.toBe(1);
+  });
+});

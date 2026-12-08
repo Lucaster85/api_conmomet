@@ -1,7 +1,8 @@
 const { sendServerError } = require("../helpers/httpErrors");
 const { Op } = require("sequelize");
 const db = require("../models");
-const { computeNetAmount, sumAdjustments, round2 } = require("../helpers/payrollCalculations");
+const { round2 } = require("../helpers/payrollCalculations");
+const { recalculateEntryLoanDeduction } = require("../services/loanCarryover");
 const { getUsdRateConfig } = require("../helpers/systemSettings");
 const { rateDateForPeriod, fetchUsdRateForDate, fetchCurrentUsdRate } = require("../services/exchangeRateService");
 const { ensureSacPeriod } = require("../services/sacService");
@@ -15,33 +16,6 @@ async function findUsdLoanPaymentsOfPeriod(periodId, transaction) {
     include: [{ model: db.PayrollEntry, as: "payrollEntry", where: { pay_period_id: periodId }, attributes: ["id"] }],
     transaction,
   });
-}
-
-// Recalcula gross/net de una liquidación a partir de sus líneas y ajustes actuales — mismo patrón
-// que payrollAdjustmentController#recalculateEntry, acá solo cambia loan_installments_deducted.
-async function recalculateEntryLoanDeduction(entryId, transaction) {
-  const entry = await db.PayrollEntry.findByPk(entryId, { transaction });
-  if (!entry) return;
-
-  const loanDeductionRows = await db.LoanPayment.findAll({
-    where: { payroll_entry_id: entryId, loan_installment_id: { [Op.ne]: null } },
-    transaction,
-  });
-  const loan_installments_deducted = round2(
-    loanDeductionRows.reduce((sum, p) => sum + (p.amount_ars != null ? Number(p.amount_ars) : Number(p.amount)), 0)
-  );
-
-  const adjustments = await db.PayrollAdjustment.findAll({ where: { payroll_entry_id: entryId }, transaction });
-  const { deds, deposits } = sumAdjustments(adjustments);
-  const net_amount = computeNetAmount({
-    gross_amount: entry.gross_amount,
-    deds,
-    deposits,
-    advances_deducted: entry.advances_deducted,
-    loan_installments_deducted,
-  });
-
-  await entry.update({ loan_installments_deducted, net_amount }, { transaction });
 }
 
 module.exports = {

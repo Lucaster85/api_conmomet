@@ -6,8 +6,8 @@ const { computeNetAmount, sumAdjustments, calculateMonthlyOvertimeAmount } = req
 const { uploadToR2 } = require("../helpers");
 const { deductibleAdvanceWhere } = require("../helpers/salaryAdvanceScope");
 const { findDueLoanInstallments } = require("../services/loanInstallmentDue");
-const { getUsdRateConfig } = require("../helpers/systemSettings");
-const { rateDateForPeriod, fetchUsdRateForDate, fetchCurrentUsdRate } = require("../services/exchangeRateService");
+const { installmentDeductionAmount, buildPaymentNotes, refreshLoanStatus } = require("../services/loanCarryover");
+const { resolvePeriodUsdRate } = require("../services/periodUsdRate");
 const { semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 const { INDEMNITY_LINE_TYPES, FinalPayrollError, findTerminationOfEntry, confirmFinalEntry, onFinalEntryPaid, computePendingDebt } = require("../services/finalPayrollService");
@@ -798,7 +798,10 @@ module.exports = {
       const periodLoanInstallments = entryIds.length > 0
         ? await db.LoanInstallment.findAll({
           where: { payroll_entry_id: { [Op.in]: entryIds } },
-          attributes: ["id", "loan_id", "payroll_entry_id", "installment_number", "principal_amount", "interest_amount", "total_amount"],
+          attributes: [
+            "id", "loan_id", "payroll_entry_id", "installment_number", "principal_amount", "interest_amount", "total_amount",
+            "kind", "status", "paid_amount", "carried_amount", "adjustment_reason",
+          ],
           // currency viene del préstamo; exchange_rate/amount_ars/date del LoanPayment que la
           // descontó — para que el recibo pueda mostrar con qué cotización se convirtió una cuota
           // en dólares, trazable igual que en el detalle de movimientos del préstamo.
@@ -971,35 +974,16 @@ module.exports = {
       }
 
       // Cotización del dólar para las cuotas de préstamo en USD que venzan en esta corrida — se
-      // resuelve una sola vez (memoizada acá) aunque varios empleados tengan cuota USD. Orden:
-      // 1) la ya cargada a mano (no se pisa); 2) la histórica definitiva de `end_date + 1`; 3) la
-      // del día, como provisoria, si la definitiva todavía no se publicó. `null` si ninguna
-      // responde — el caller decide (nunca se genera con cotización 0).
+      // resuelve una sola vez (memoizada acá) aunque varios empleados tengan cuota USD
+      // (ver services/periodUsdRate.js).
       let usdRateResolution;
       let usdRateFailed = false;
       const resolveUsdRateForPeriod = async () => {
         if (usdRateResolution) return usdRateResolution;
         if (usdRateFailed) return null;
-        if (period.usd_exchange_rate && period.usd_exchange_rate_source === "manual") {
-          usdRateResolution = { rate: Number(period.usd_exchange_rate), date: period.usd_exchange_rate_date, source: "manual" };
-          return usdRateResolution;
-        }
-        const config = await getUsdRateConfig();
-        const ruleDate = rateDateForPeriod(period);
-        const definitive = await fetchUsdRateForDate(ruleDate, config);
-        if (definitive) {
-          await period.update({ usd_exchange_rate: definitive.rate, usd_exchange_rate_date: definitive.date, usd_exchange_rate_source: "api", usd_exchange_rate_locked_at: null });
-          usdRateResolution = { rate: definitive.rate, date: definitive.date, source: "api" };
-          return usdRateResolution;
-        }
-        const current = await fetchCurrentUsdRate(config);
-        if (current) {
-          await period.update({ usd_exchange_rate: current.rate, usd_exchange_rate_date: ruleDate, usd_exchange_rate_source: "api", usd_exchange_rate_locked_at: null });
-          usdRateResolution = { rate: current.rate, date: ruleDate, source: "api" };
-          return usdRateResolution;
-        }
-        usdRateFailed = true;
-        return null;
+        usdRateResolution = await resolvePeriodUsdRate(period);
+        usdRateFailed = !usdRateResolution;
+        return usdRateResolution;
       };
 
       // Load holidays for the period
@@ -1200,17 +1184,19 @@ module.exports = {
         // una cuota atrasada usa la cotización de la quincena donde efectivamente se descuenta.
         const arsLoanInstallments = dueLoanInstallments.filter((i) => i.loan.currency !== "USD");
         const usdLoanInstallments = dueLoanInstallments.filter((i) => i.loan.currency === "USD");
-        const arsLoanDeducted = arsLoanInstallments.reduce((sum, i) => sum + parseFloat(i.total_amount), 0);
+        // Una cuota ya vinculada suma lo que realmente se descontó (una parcial, menos; una
+        // postergada, nada): regenerar respeta el cambio que hizo el administrativo.
+        const arsLoanDeducted = arsLoanInstallments.reduce((sum, i) => sum + installmentDeductionAmount(i), 0);
+        const usdLoanDeductedUsd = usdLoanInstallments.reduce((sum, i) => sum + installmentDeductionAmount(i), 0);
 
         let usdRate = null;
-        if (usdLoanInstallments.length > 0) {
+        if (usdLoanDeductedUsd > 0) {
           const resolved = await resolveUsdRateForPeriod();
           if (!resolved) {
             return res.status(400).json({ error: "No se pudo obtener la cotización del dólar; cargala a mano desde el detalle de la quincena y volvé a generar." });
           }
           usdRate = resolved.rate;
         }
-        const usdLoanDeductedUsd = usdLoanInstallments.reduce((sum, i) => sum + parseFloat(i.total_amount), 0);
         const usdLoanDeductedArs = usdRate ? r2(usdLoanDeductedUsd * usdRate) : 0;
         const loan_installments_deducted = r2(arsLoanDeducted + usdLoanDeductedArs);
 
@@ -1375,8 +1361,8 @@ module.exports = {
           }
 
           // Efectos colaterales de las cuotas de préstamo que vencen ahora — solo una vez por
-          // cuota (si ya está "deducted" es porque una corrida anterior ya la procesó; sumarla al
-          // total de arriba es correcto, pero repetir el descuento de capital no lo es).
+          // cuota (si ya no está pendiente es porque una corrida anterior la cobró, o el
+          // administrativo la cambió; sumar lo descontado arriba es correcto, repetirlo no).
           // Una misma liquidación puede traer varias cuotas del mismo préstamo (cuotas atrasadas o
           // mensualizados): cada `inst.loan` es una instancia distinta, así que se unifican para no
           // pisar el saldo con un valor viejo.
@@ -1387,9 +1373,7 @@ module.exports = {
             inst.loan = loansById.get(inst.loan_id);
 
             const isUsdInstallment = inst.loan.currency === "USD";
-            const notes = isUsdInstallment
-              ? `Cuota ${inst.installment_number}/${inst.loan.num_installments} — USD ${inst.total_amount} (Cot: $${usdRate})`
-              : `Cuota ${inst.installment_number}/${inst.loan.num_installments}`;
+            const notes = buildPaymentNotes({ loan: inst.loan, installment: inst, paidAmount: inst.total_amount, usdRate });
 
             const payment = await db.LoanPayment.create({
               loan_id: inst.loan_id,
@@ -1407,15 +1391,16 @@ module.exports = {
               payroll_entry_id: entryId,
               deducted_at: period.end_date,
               loan_payment_id: payment.id,
+              paid_amount: inst.total_amount,
+              paid_principal_amount: inst.principal_amount,
+              paid_interest_amount: inst.interest_amount,
             });
 
             const loanRow = inst.loan;
-            const newBalance = r2(Number(loanRow.remaining_balance) - Number(inst.principal_amount));
-            const isLast = inst.installment_number === loanRow.num_installments;
-            await loanRow.update({
-              remaining_balance: newBalance,
-              status: (isLast || newBalance <= 0) ? "completed" : loanRow.status,
-            });
+            await loanRow.update({ remaining_balance: r2(Number(loanRow.remaining_balance) - Number(inst.principal_amount)) });
+          }
+          for (const loanRow of loansById.values()) {
+            await refreshLoanStatus(loanRow);
           }
 
           const savedEntry = await db.PayrollEntry.findByPk(entryId);
@@ -1432,6 +1417,7 @@ module.exports = {
 
       return res.status(201).json({ count: generated.length, data: generated, skipped });
     } catch (error) {
+      if (error instanceof PayrollEntryDiscardError) return res.status(error.status).json({ error: error.message });
       return sendServerError(res, error);
     }
   },
