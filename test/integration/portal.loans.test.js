@@ -60,3 +60,35 @@ describe("portal del empleado: préstamos", () => {
     expect(line.adjustment_reason).toBeUndefined();
   });
 });
+
+describe("estado de la liquidación de cada cuota", () => {
+  const statusesOf = (installments) => installments.map((i) => i.payrollEntry?.status ?? null);
+
+  it("el detalle del préstamo dice en qué liquidación está cada cuota y su pago", async () => {
+    await setup();
+    const loan = await db.Loan.findOne();
+    const entry = await db.PayrollEntry.findOne();
+    await db.LoanPayment.create({ loan_id: loan.id, payroll_entry_id: entry.id, amount: 100, date: "2026-01-31" });
+    const admin = await createActor({ permissions: ["loans_read"] });
+
+    const before = await as(admin).get(`/loans/${loan.id}`);
+    await entry.update({ status: "paid" });
+    const after = await as(admin).get(`/loans/${loan.id}`);
+
+    expect(before.status).toBe(200);
+    expect(statusesOf(before.body.installments)).toEqual(["confirmed", null]);
+    expect(before.body.installments[0].payrollEntry.payPeriod).toMatchObject({ type: "second_half", month: 1, year: 2026 });
+    expect(before.body.payments[0].payrollEntry.status).toBe("confirmed");
+    expect(statusesOf(after.body.installments)).toEqual(["paid", null]);
+  });
+
+  it("el portal recibe solo el estado de la liquidación de cada cuota", async () => {
+    const { actor } = await setup();
+
+    const res = await as(actor).get("/me/loans");
+
+    const [{ installments }] = res.body.data;
+    expect(statusesOf(installments)).toEqual(["confirmed", null]);
+    expect(Object.keys(installments[0].payrollEntry).sort()).toEqual(["id", "status"]);
+  });
+});

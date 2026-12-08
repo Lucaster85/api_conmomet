@@ -213,6 +213,13 @@ const loanController = {
             as: 'installments',
             separate: true,
             order: [['installment_number', 'ASC']],
+            // En qué liquidación está cada cuota: mientras no se pague se muestra "En liquidación".
+            include: [{
+              model: PayrollEntry,
+              as: 'payrollEntry',
+              attributes: ['id', 'status'],
+              include: [{ model: PayPeriod, as: 'payPeriod', attributes: ['id', 'type', 'month', 'year'] }]
+            }],
           },
           {
             model: LoanPayment,
@@ -223,7 +230,7 @@ const loanController = {
               {
                 model: PayrollEntry,
                 as: 'payrollEntry',
-                attributes: ['id', 'pay_period_id'],
+                attributes: ['id', 'pay_period_id', 'status'],
                 include: [{ model: PayPeriod, as: 'payPeriod', attributes: ['id', 'start_date', 'end_date', 'type', 'month', 'year', 'status'] }]
               }
             ]
