@@ -298,8 +298,10 @@ module.exports = {
                         order: [['installment_number', 'ASC']],
                         attributes: [
                             'id', 'loan_id', 'installment_number', 'kind', 'status', 'due_year', 'due_month',
-                            'due_period_type', 'total_amount', 'paid_amount', 'carried_amount'
-                        ]
+                            'due_period_type', 'total_amount', 'paid_amount', 'carried_amount', 'payroll_entry_id'
+                        ],
+                        // Solo el estado: una cuota de una liquidación sin pagar no se muestra como pagada.
+                        include: [{ model: db.PayrollEntry, as: 'payrollEntry', attributes: ['id', 'status'] }]
                     },
                     {
                         model: db.LoanInterestApplication,
