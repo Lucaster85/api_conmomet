@@ -703,7 +703,7 @@ module.exports = {
       const entries = await db.PayrollEntry.findAll({
         where: { pay_period_id: period.id },
         include: [
-          { model: db.Employee, as: "employee", attributes: ["id", "name", "lastname", "dni", "hourly_rate", "pay_type", "monthly_salary", "position"] },
+          { model: db.Employee, as: "employee", attributes: ["id", "name", "lastname", "dni", "hourly_rate", "pay_type", "monthly_salary", "position", "phone"] },
           { model: db.PayrollLine, as: "lines", order: [["id", "ASC"]] },
           { model: db.PayrollAdjustment, as: "adjustments", order: [["id", "ASC"]] },
         ],
@@ -806,15 +806,28 @@ module.exports = {
           // descontó — para que el recibo pueda mostrar con qué cotización se convirtió una cuota
           // en dólares, trazable igual que en el detalle de movimientos del préstamo.
           include: [
-            { model: db.Loan, as: "loan", attributes: ["id", "currency"] },
+            { model: db.Loan, as: "loan", attributes: ["id", "currency", "amount", "num_installments", "installment_amount"] },
             { model: db.LoanPayment, as: "payment", attributes: ["id", "exchange_rate", "amount_ars", "date"] },
           ],
           order: [["installment_number", "ASC"]],
         })
         : [];
 
+      // Saldos postergados pendientes de cada préstamo, para avisarlo al cambiar la cuota.
+      const queueRows = periodLoanInstallments.length > 0
+        ? await db.LoanInstallment.findAll({
+          where: { loan_id: { [Op.in]: periodLoanInstallments.map((i) => i.loan_id) }, kind: "carryover", status: "scheduled" },
+          attributes: ["loan_id", "total_amount"],
+        })
+        : [];
+      const deferredByLoan = new Map();
+      for (const row of queueRows) {
+        deferredByLoan.set(row.loan_id, r2((deferredByLoan.get(row.loan_id) || 0) + Number(row.total_amount)));
+      }
+
       const loanInstallmentsByEntry = {};
       for (const inst of periodLoanInstallments) {
+        if (inst.loan) inst.loan.setDataValue("deferred_balance", deferredByLoan.get(inst.loan_id) || 0);
         if (!loanInstallmentsByEntry[inst.payroll_entry_id]) {
           loanInstallmentsByEntry[inst.payroll_entry_id] = [];
         }

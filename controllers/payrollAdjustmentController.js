@@ -314,6 +314,8 @@ const payrollAdjustmentController = {
   // un cambio), una parte o nada. Lo que no se cobra pasa a los saldos postergados del préstamo.
   loanDeduction: async (req, res) => {
     const { payroll_entry_id, loan_id, amount } = req.body || {};
+    // Vista previa: se hace el cambio dentro de la transacción y se deshace.
+    const preview = req.body?.preview === true;
     const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
 
     if (!payroll_entry_id || !loan_id) {
@@ -348,17 +350,22 @@ const payrollAdjustmentController = {
       // Fuera de la transacción, como en `generate`: la cotización queda guardada en la quincena.
       let usdRate = null;
       if (loan.currency === 'USD' && Number(amount) > 0) {
-        usdRate = Number(period.usd_exchange_rate) || (await resolvePeriodUsdRate(period))?.rate || null;
+        usdRate = Number(period.usd_exchange_rate) || null;
+        // La vista previa no consulta la API ni guarda nada: el calendario no depende de la cotización.
+        if (!usdRate) usdRate = preview ? 1 : (await resolvePeriodUsdRate(period))?.rate || null;
       }
 
-      const result = await sequelize.transaction(async (transaction) => {
+      const transaction = await sequelize.transaction();
+      let result;
+      let lockedLoan;
+      try {
         // Bloqueo de la liquidación y del préstamo: dos cambios simultáneos imputarían dos veces.
         const lockedEntry = await PayrollEntry.findByPk(entry.id, { transaction, lock: transaction.LOCK.UPDATE });
-        const lockedLoan = await Loan.findByPk(loan.id, { transaction, lock: transaction.LOCK.UPDATE });
+        lockedLoan = await Loan.findByPk(loan.id, { transaction, lock: transaction.LOCK.UPDATE });
         const lockedBlocker = loanDeductionBlocker(lockedEntry, period);
         if (lockedBlocker) throw new LoanCarryoverError(lockedBlocker);
 
-        const applied = await applyLoanDeduction({
+        result = await applyLoanDeduction({
           entry: lockedEntry,
           period,
           loan: lockedLoan,
@@ -367,21 +374,31 @@ const payrollAdjustmentController = {
           userId: req.user?.id,
           usdRate,
           transaction,
+          requireReason: !preview,
         });
-        return { ...applied, loan: lockedLoan };
-      });
+        if (preview) await transaction.rollback();
+        else await transaction.commit();
+      } catch (error) {
+        if (!transaction.finished) await transaction.rollback();
+        throw error;
+      }
 
       return res.status(200).json({
         data: {
+          preview,
           amount_due: result.amount_due,
           amount_paid: result.amount_paid,
           carried: result.carried,
+          queue: result.queue,
+          deferred_balance: result.deferred_balance,
+          last_due: result.last_due,
+          pending_count: result.pending_count,
           entry: {
             id: result.entry.id,
             loan_installments_deducted: result.entry.loan_installments_deducted,
             net_amount: result.entry.net_amount,
           },
-          loan: { id: result.loan.id, status: result.loan.status, remaining_balance: result.loan.remaining_balance },
+          loan: { id: lockedLoan.id, status: lockedLoan.status, remaining_balance: lockedLoan.remaining_balance },
         },
       });
     } catch (error) {
