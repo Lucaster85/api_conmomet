@@ -41,6 +41,12 @@ async function findLoanChangeBlocker(loan, { transaction } = {}) {
     return "No se puede modificar: ya se descontó o vinculó alguna cuota de este préstamo.";
   }
 
+  // Reprogramar rearma el plan: un interés aplicado quedaría colgado de saldos que ya no existen.
+  const activeInterest = await db.LoanInterestApplication.findOne({ where: { loan_id: loan.id, status: "active" }, transaction });
+  if (activeInterest) {
+    return "No se puede modificar: el préstamo tiene un interés aplicado. Anulalo primero.";
+  }
+
   const existingPayment = await db.LoanPayment.findOne({ where: { loan_id: loan.id }, transaction });
   if (existingPayment) {
     return "No se puede modificar: el préstamo ya tiene pagos registrados.";

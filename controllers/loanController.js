@@ -9,6 +9,7 @@ const { getMaxLoanAmount } = require('../helpers/systemSettings');
 const { findActiveLoan, findLoanChangeBlocker } = require('../helpers/loanValidations');
 const { terminationBlockMessage } = require('../services/terminationGuards');
 const { executeLoanSettlement, LoanSettlementError } = require('../services/loanSettlement');
+const { applyCarryoverInterest, cancelCarryoverInterest, LoanCarryoverError } = require('../services/loanCarryover');
 
 // Snapshot de los términos de cuota fija, para guardar "antes"/"después" en LoanChangeAlert.
 const loanTermsSnapshot = (loan) => ({
@@ -172,7 +173,12 @@ const loanController = {
           where: { loan_id: { [Op.in]: changeableLoanIds } },
           attributes: ['loan_id'],
         });
+        const loansWithInterest = await LoanInterestApplication.findAll({
+          where: { loan_id: { [Op.in]: changeableLoanIds }, status: 'active' },
+          attributes: ['loan_id'],
+        });
         unchangeableLoanIds = new Set([
+          ...loansWithInterest.map((a) => a.loan_id),
           ...touchedInstallments.map((i) => i.loan_id),
           ...loansWithPayments.map((p) => p.loan_id),
         ]);
@@ -227,7 +233,10 @@ const loanController = {
             as: 'interestApplications',
             separate: true,
             order: [['applied_at', 'DESC']],
-            include: [{ model: User, as: 'appliedBy', attributes: ['id', 'name', 'lastname'] }]
+            include: [
+              { model: User, as: 'appliedBy', attributes: ['id', 'name', 'lastname'] },
+              { model: User, as: 'cancelledBy', attributes: ['id', 'name', 'lastname'] }
+            ]
           }
         ]
       });
@@ -692,13 +701,32 @@ const loanController = {
         await t.rollback();
         return res.status(404).json({ message: 'Loan not found' });
       }
-      if (loan.plan_type !== 'discretionary') {
-        await t.rollback();
-        return res.status(400).json({ message: 'El interés de un préstamo de cuota fija ya está incluido en sus cuotas.' });
-      }
       if (loan.status !== 'active') {
         await t.rollback();
         return res.status(400).json({ message: 'Sólo se puede aplicar interés a préstamos activos' });
+      }
+
+      // Cuota fija (FLOWS.md §92): el interés va a la cola de saldos postergados. Con `preview`
+      // se calcula igual y se deshace.
+      if (loan.plan_type === 'fixed_installments') {
+        const preview = req.body.preview === true;
+        const notes = typeof req.body.notes === 'string' ? req.body.notes.trim() : '';
+        if (!preview && !notes) {
+          await t.rollback();
+          return res.status(400).json({ message: 'Indicá el motivo del interés.' });
+        }
+        const result = await applyCarryoverInterest({
+          loan,
+          baseType: req.body.base_type,
+          ratePercent: req.body.rate_percent,
+          amount: req.body.amount,
+          notes,
+          userId: req.user?.id,
+          transaction: t,
+        });
+        if (preview) await t.rollback();
+        else await t.commit();
+        return res.status(200).json({ ...result, preview, application: preview ? null : result.application, loan });
       }
 
       const rate = req.body.rate_percent !== undefined && req.body.rate_percent !== null && req.body.rate_percent !== ''
@@ -746,8 +774,41 @@ const loanController = {
       res.status(200).json({ loan, application });
     } catch (error) {
       await t.rollback();
+      if (error instanceof LoanCarryoverError) return res.status(error.status).json({ message: error.message });
       console.error('Error applying interest to loan:', error);
       res.status(500).json({ message: 'Internal server error' });
+    }
+  },
+
+  // PUT /api/loans/:id/interest-applications/:appId/cancel
+  // Solo cuota fija: en un préstamo a discreción el interés ya está sumado al saldo.
+  cancelInterest: async (req, res) => {
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+    if (!reason) return res.status(400).json({ message: 'Indicá el motivo de la anulación.' });
+
+    const t = await Loan.sequelize.transaction();
+    try {
+      const loan = await Loan.findByPk(req.params.id, { transaction: t, lock: t.LOCK.UPDATE });
+      const application = loan && await LoanInterestApplication.findOne({
+        where: { id: req.params.appId, loan_id: loan.id }, transaction: t,
+      });
+      if (!application) {
+        await t.rollback();
+        return res.status(404).json({ message: 'Interés no encontrado.' });
+      }
+      if (loan.plan_type !== 'fixed_installments' || application.status !== 'active' || loan.status !== 'active') {
+        await t.rollback();
+        return res.status(400).json({ message: 'Solo se puede anular un interés vigente de un préstamo de cuota fija activo.' });
+      }
+
+      await cancelCarryoverInterest({ loan, application, reason, userId: req.user?.id, transaction: t });
+      await t.commit();
+      return res.status(200).json({ loan, application });
+    } catch (error) {
+      await t.rollback();
+      if (error instanceof LoanCarryoverError) return res.status(error.status).json({ message: error.message });
+      console.error('Error cancelling loan interest:', error);
+      return res.status(500).json({ message: 'Internal server error' });
     }
   },
 

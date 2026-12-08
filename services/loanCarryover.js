@@ -11,6 +11,7 @@ const { recordAudit } = require("./auditLogService");
 const { findDueLoanInstallments } = require("./loanInstallmentDue");
 const { quincenaIndex } = require("./loanAmortizationService");
 const { round2, computeNetAmount, sumAdjustments } = require("../helpers/payrollCalculations");
+const { todayArgentina } = require("./sacService");
 
 /** Error con el status HTTP que el controller tiene que devolver. */
 class LoanCarryoverError extends Error {
@@ -121,43 +122,73 @@ function* queueDueIndexes({ loan, lastDueIndex, half, notBeforeIndex }) {
   for (; ; month += 1) yield month * 2 + halfBit;
 }
 
+const timeOf = (value) => (value ? new Date(value).getTime() : 0);
+// Intereses de cuota fija vigentes (los de préstamos a discreción suman al saldo, no a la cola).
+const isQueueInterest = (a) => a.status !== "cancelled" && a.base_type !== "remaining_balance";
+
+/**
+ * Tramos de la cola en orden cronológico, ya descontado lo que cobraron las cuotas de la cola. Puro.
+ * Cada tramo es lo que mandó una cuota del plan o un interés aplicado; `collected` dice cuánto de
+ * ese tramo ya se cobró.
+ * @throws {LoanCarryoverError} si la cola ya cobró más de lo que se le mandó
+ */
+function queueChunks({ installments, interestApplications = [] }) {
+  const chunks = [
+    ...installments
+      .filter((i) => i.kind !== "carryover" && (i.status === "partial" || i.status === "deferred"))
+      .map((i) => ({
+        at: timeOf(i.adjusted_at),
+        order: [0, i.installment_number],
+        interest: toCents(i.interest_amount) - toCents(i.paid_interest_amount),
+        principal: toCents(i.principal_amount) - toCents(i.paid_principal_amount),
+        collected: 0,
+      })),
+    ...interestApplications.filter(isQueueInterest).map((a) => ({
+      at: timeOf(a.createdAt || a.created_at),
+      order: [1, a.id],
+      applicationId: a.id,
+      interest: toCents(a.interest_amount),
+      principal: 0,
+      collected: 0,
+    })),
+  ].sort((x, y) => x.at - y.at || x.order[0] - y.order[0] || x.order[1] - y.order[1]);
+
+  const carryover = installments.filter((i) => i.kind === "carryover" && !isPendingCarryover(i));
+  for (const [part, column] of [["interest", "paid_interest_amount"], ["principal", "paid_principal_amount"]]) {
+    let collected = carryover.reduce((sum, i) => sum + toCents(i[column]), 0);
+    for (const chunk of chunks) {
+      const taken = Math.min(chunk[part], collected);
+      chunk[part] -= taken;
+      chunk.collected += taken;
+      collected -= taken;
+    }
+    if (collected > 0) throw new LoanCarryoverError(OVERCOLLECTED_MESSAGE);
+  }
+  return chunks;
+}
+
 /**
  * La cola de saldos postergados que corresponde al estado actual de las cuotas. Puro.
  *
- * Cola = lo que mandaron las cuotas del plan (`carried_amount`) − lo ya cobrado por cuotas de la
- * cola. Se corta en cuotas del valor de la regular (la última puede ser menor), cada una con su
- * parte de interés y de capital en el orden en que se generaron.
+ * Cola = lo que mandaron las cuotas del plan (`carried_amount`) + los intereses aplicados − lo ya
+ * cobrado por cuotas de la cola. Se corta en cuotas del valor de la regular (la última puede ser
+ * menor), cada una con su parte de interés y de capital en el orden en que se generaron.
  *
  * @param {object} params
  * @param {object} params.loan - `id`, `installment_amount`, `installment_frequency`
  * @param {Array} params.installments - todas las cuotas del préstamo (las pendientes de la cola se ignoran)
+ * @param {Array} [params.interestApplications] - intereses aplicados al préstamo
  * @param {number|null} [params.notBeforeIndex] - quincena (`quincenaIndex`) de la última liquidación
  *   que tocó el préstamo: la cola no puede vencer en ella ni antes.
  * @returns {Array<object>} registros listos para `LoanInstallment.bulkCreate`
  * @throws {LoanCarryoverError} si la cola ya cobró más de lo que se le mandó
  */
-function buildCarryoverQueue({ loan, installments, notBeforeIndex = null }) {
+function buildCarryoverQueue({ loan, installments, interestApplications = [], notBeforeIndex = null }) {
   const kept = installments
     .filter((i) => !isPendingCarryover(i))
     .sort((a, b) => a.installment_number - b.installment_number);
   const planned = kept.filter((i) => i.kind !== "carryover");
-
-  const chunks = planned
-    .filter((i) => i.status === "partial" || i.status === "deferred")
-    .map((i) => ({
-      interest: toCents(i.interest_amount) - toCents(i.paid_interest_amount),
-      principal: toCents(i.principal_amount) - toCents(i.paid_principal_amount),
-    }));
-
-  for (const [part, column] of [["interest", "paid_interest_amount"], ["principal", "paid_principal_amount"]]) {
-    let collected = kept.filter((i) => i.kind === "carryover").reduce((sum, i) => sum + toCents(i[column]), 0);
-    for (const chunk of chunks) {
-      const taken = Math.min(chunk[part], collected);
-      chunk[part] -= taken;
-      collected -= taken;
-    }
-    if (collected > 0) throw new LoanCarryoverError(OVERCOLLECTED_MESSAGE);
-  }
+  const chunks = queueChunks({ installments, interestApplications });
 
   let pendingPrincipal = chunks.reduce((sum, c) => sum + c.principal, 0);
   let pending = pendingPrincipal + chunks.reduce((sum, c) => sum + c.interest, 0);
@@ -232,9 +263,12 @@ async function rebuildCarryover(loan, { transaction } = {}) {
     .filter((p) => p && (p.type === "first_half" || p.type === "second_half"))
     .map((p) => quincenaIndex(p.year, p.month, p.type));
 
+  const interestApplications = await db.LoanInterestApplication.findAll({ where: { loan_id: loan.id }, transaction });
+
   const records = buildCarryoverQueue({
     loan,
     installments,
+    interestApplications,
     notBeforeIndex: periodIndexes.length > 0 ? Math.max(...periodIndexes) : null,
   });
 
@@ -243,6 +277,113 @@ async function rebuildCarryover(loan, { transaction } = {}) {
     transaction,
   });
   return records.length > 0 ? db.LoanInstallment.bulkCreate(records, { transaction }) : [];
+}
+
+/**
+ * Cómo está el calendario pendiente de un préstamo: las cuotas de la cola, cuánto suman y en qué
+ * quincena vence la última cuota (del plan o de la cola).
+ */
+async function pendingSchedule(loanId, { transaction } = {}) {
+  const rows = await db.LoanInstallment.findAll({
+    where: { loan_id: loanId, status: "scheduled" },
+    order: [["installment_number", "ASC"]],
+    transaction,
+  });
+  const queue = rows.filter((i) => i.kind === "carryover").map((i) => ({
+    installment_number: i.installment_number,
+    due_year: i.due_year,
+    due_month: i.due_month,
+    due_period_type: i.due_period_type,
+    total_amount: Number(i.total_amount),
+  }));
+  const last = rows.reduce((max, i) => (!max || dueIndexOf(i) > dueIndexOf(max) ? i : max), null);
+  return {
+    queue,
+    pending_count: rows.length,
+    deferred_balance: fromCents(queue.reduce((sum, i) => sum + toCents(i.total_amount), 0)),
+    last_due: last && { due_year: last.due_year, due_month: last.due_month, due_period_type: last.due_period_type },
+  };
+}
+
+/**
+ * Aplica interés a un préstamo de cuota fija: un % sobre lo postergado pendiente o un monto fijo.
+ * Se suma a la cola como interés; no toca el capital ni las cuotas del plan. Corre en la
+ * transacción del caller (la vista previa es esto mismo con rollback).
+ */
+async function applyCarryoverInterest({ loan, baseType, ratePercent, amount, notes, userId, transaction }) {
+  if (!["deferred_balance", "fixed_amount"].includes(baseType)) {
+    throw new LoanCarryoverError("En un préstamo de cuota fija el interés es un porcentaje sobre lo postergado o un monto fijo.");
+  }
+  const { deferred_balance: base } = await pendingSchedule(loan.id, { transaction });
+
+  let rate = null;
+  let interest;
+  if (baseType === "deferred_balance") {
+    rate = Number(ratePercent);
+    if (!(rate > 0 && rate <= 100)) throw new LoanCarryoverError("La tasa tiene que ser mayor a 0 y hasta 100.");
+    if (base <= 0) {
+      throw new LoanCarryoverError("El préstamo no tiene saldos postergados sobre los que calcular el interés.");
+    }
+    interest = round2((base * rate) / 100);
+  } else {
+    interest = round2(Number(amount));
+  }
+  if (!(interest > 0 && interest < 1e9)) throw new LoanCarryoverError("El interés tiene que ser mayor a cero.");
+
+  const application = await db.LoanInterestApplication.create({
+    loan_id: loan.id,
+    applied_by: userId,
+    applied_at: todayArgentina(),
+    base_type: baseType,
+    rate_percent_used: rate,
+    capital_before: base,
+    interest_amount: interest,
+    capital_after: round2(base + interest),
+    notes,
+  }, { transaction });
+
+  await rebuildCarryover(loan, { transaction });
+  await recordAudit({
+    entityType: "Loan",
+    entityId: loan.id,
+    action: "update",
+    fieldChanged: "carryover_interest",
+    previousValue: base,
+    newValue: round2(base + interest),
+    amount: interest,
+    context: { employee_id: loan.employee_id, base_type: baseType, rate_percent: rate },
+    userId,
+  }, transaction);
+
+  return { application, base, interest_amount: interest, ...(await pendingSchedule(loan.id, { transaction })) };
+}
+
+/** Anula (sin borrar) un interés de cuota fija mientras no se haya empezado a cobrar. */
+async function cancelCarryoverInterest({ loan, application, reason, userId, transaction }) {
+  const installments = await db.LoanInstallment.findAll({ where: { loan_id: loan.id }, transaction });
+  const interestApplications = await db.LoanInterestApplication.findAll({ where: { loan_id: loan.id }, transaction });
+  const chunk = queueChunks({ installments, interestApplications }).find((c) => c.applicationId === application.id);
+  if (!chunk || chunk.collected > 0) {
+    throw new LoanCarryoverError("No se puede anular: ese interés ya se empezó a cobrar.");
+  }
+
+  await application.update(
+    { status: "cancelled", cancelled_by: userId, cancelled_at: new Date(), cancellation_reason: reason },
+    { transaction }
+  );
+  await rebuildCarryover(loan, { transaction });
+  await refreshLoanStatus(loan, { transaction });
+  await recordAudit({
+    entityType: "Loan",
+    entityId: loan.id,
+    action: "update",
+    fieldChanged: "carryover_interest_cancelled",
+    previousValue: application.interest_amount,
+    newValue: 0,
+    amount: application.interest_amount,
+    context: { employee_id: loan.employee_id, application_id: application.id, reason },
+    userId,
+  }, transaction);
 }
 
 /** Un préstamo está completo cuando no le quedan cuotas pendientes (no al llegar a la N° `num_installments`). */
@@ -331,7 +472,7 @@ async function recalculateEntryLoanDeduction(entryId, transaction) {
  * @param {number|null} [params.usdRate] - cotización de la quincena, para un préstamo en dólares
  * @param {object} params.transaction
  */
-async function applyLoanDeduction({ entry, period, loan, amount, reason, userId, usdRate = null, transaction }) {
+async function applyLoanDeduction({ entry, period, loan, amount, reason, userId, usdRate = null, transaction, requireReason = true }) {
   const linked = await db.LoanInstallment.findAll({
     where: { loan_id: loan.id, payroll_entry_id: entry.id },
     transaction,
@@ -361,7 +502,7 @@ async function applyLoanDeduction({ entry, period, loan, amount, reason, userId,
   if (left < 0 || left > totalDue) {
     throw new LoanCarryoverError(`El importe tiene que estar entre 0 y ${formatMoney(fromCents(totalDue), loan.currency)}.`);
   }
-  if (left < totalDue && !reason) {
+  if (left < totalDue && !reason && requireReason) {
     throw new LoanCarryoverError("Indicá el motivo por el que se descuenta menos que la cuota.");
   }
   const isUsd = loan.currency === "USD";
@@ -440,15 +581,19 @@ async function applyLoanDeduction({ entry, period, loan, amount, reason, userId,
     userId,
   }, transaction);
 
-  return { ...summary, entry: updatedEntry };
+  return { ...summary, entry: updatedEntry, ...(await pendingSchedule(loan.id, { transaction })) };
 }
 
 module.exports = {
   LoanCarryoverError,
   splitPayment,
   buildCarryoverQueue,
+  queueChunks,
   rebuildCarryover,
   applyLoanDeduction,
+  applyCarryoverInterest,
+  cancelCarryoverInterest,
+  pendingSchedule,
   revertLoanInstallments,
   refreshLoanStatus,
   recalculateEntryLoanDeduction,

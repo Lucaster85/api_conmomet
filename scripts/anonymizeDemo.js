@@ -202,7 +202,7 @@ const WIPE = {
   Budgets: ["description", "notes", "rejection_reason"], ClientPurchaseOrders: ["adjustment_notes", "payment_terms", "rejection_reason"],
   EmployeeTerminations: ["cancellation_reason", "cause_description", "debt_resolution_notes", "notes"], Employees: ["notes"],
   EmployerCosts: ["notes"], EntityDocuments: ["notes"], Invoices: ["cancellation_reason", "notes"], LeaveRequests: ["notes"],
-  LoanInstallments: ["adjustment_reason"], LoanInterestApplications: ["notes"], LoanPayments: ["notes"], Loans: ["cancellation_reason", "notes", "rejection_reason"],
+  LoanInstallments: ["adjustment_reason"], LoanInterestApplications: ["notes", "cancellation_reason"], LoanPayments: ["notes"], Loans: ["cancellation_reason", "notes", "rejection_reason"],
   OcaLines: ["notes"], OcaMaterialItems: ["notes"], Ocas: ["notes", "rejection_reason"], OcaStatusLogs: ["notes"],
   PayrollEntries: ["notes"], PayrollLines: ["edit_reason"], PlantRequirements: ["notes"], Plants: ["notes"],
   ProjectLogEntries: ["note"], ProjectManualHours: ["void_reason"], Projects: ["description", "notes"],
