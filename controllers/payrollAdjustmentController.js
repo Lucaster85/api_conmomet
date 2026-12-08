@@ -1,9 +1,20 @@
-const { PayrollAdjustment, PayrollEntry, PayrollLine, Employee, sequelize } = require('../models');
+const { PayrollAdjustment, PayrollEntry, PayrollLine, PayPeriod, Loan, Employee, sequelize } = require('../models');
 const { recordAudit } = require('../services/auditLogService');
+const { applyLoanDeduction, LoanCarryoverError } = require('../services/loanCarryover');
+const { resolvePeriodUsdRate } = require('../services/periodUsdRate');
 const { round2, computeNetAmount, sumAdjustments } = require('../helpers/payrollCalculations');
+const { NON_QUINCENA_TYPES } = require('../helpers/payPeriodTypes');
 
 const ADJUSTMENT_TYPES = ['bonus', 'deduction', 'deposit'];
 const invalidTypeMessage = `Tipo de ajuste inválido. Valores permitidos: ${ADJUSTMENT_TYPES.join(', ')}.`;
+
+// Motivo por el que la cuota de préstamo de una liquidación no se puede cambiar, o null.
+function loanDeductionBlocker(entry, period) {
+  if (entry.status === 'paid') return 'No se puede editar una liquidación ya pagada.';
+  if (NON_QUINCENA_TYPES.includes(period.type)) return 'Las cuotas de préstamo solo se cambian en la liquidación de una quincena.';
+  if (period.status !== 'open') return 'La quincena está cerrada: la cuota del préstamo ya no se puede cambiar.';
+  return null;
+}
 
 async function recalculateEntry(payroll_entry_id, transaction) {
   const entry = await PayrollEntry.findByPk(payroll_entry_id, { transaction });
@@ -295,6 +306,88 @@ const payrollAdjustmentController = {
       if (!t.finished) await t.rollback();
       console.error('Error in bulk payroll deposits:', error);
       res.status(500).json({ message: 'Internal server error' });
+    }
+  },
+
+  // POST /api/payroll-adjustments/loan-deduction (FLOWS.md §92)
+  // Cuánto se descuenta de un préstamo de cuota fija en esta liquidación: la cuota completa (deshace
+  // un cambio), una parte o nada. Lo que no se cobra pasa a los saldos postergados del préstamo.
+  loanDeduction: async (req, res) => {
+    const { payroll_entry_id, loan_id, amount } = req.body || {};
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+
+    if (!payroll_entry_id || !loan_id) {
+      return res.status(400).json({ message: 'Faltan la liquidación o el préstamo.' });
+    }
+    if (amount === undefined || amount === null || amount === '' || !Number.isFinite(Number(amount)) || Number(amount) < 0) {
+      return res.status(400).json({ message: 'El importe a descontar tiene que ser cero o mayor.' });
+    }
+    if (reason.length > 500) {
+      return res.status(400).json({ message: 'El motivo no puede superar los 500 caracteres.' });
+    }
+
+    try {
+      const entry = await PayrollEntry.findByPk(payroll_entry_id, { include: [{ model: PayPeriod, as: 'payPeriod' }] });
+      if (!entry) return res.status(404).json({ message: 'Liquidación no encontrada.' });
+      const period = entry.payPeriod;
+      const blocker = loanDeductionBlocker(entry, period);
+      if (blocker) return res.status(400).json({ message: blocker });
+
+      const loan = await Loan.findByPk(loan_id);
+      if (!loan) return res.status(404).json({ message: 'Préstamo no encontrado.' });
+      if (loan.employee_id !== entry.employee_id) {
+        return res.status(400).json({ message: 'El préstamo no es del empleado de esta liquidación.' });
+      }
+      if (loan.plan_type !== 'fixed_installments') {
+        return res.status(400).json({ message: 'Solo se puede cambiar la cuota de un préstamo de cuota fija.' });
+      }
+      if (!['active', 'completed'].includes(loan.status)) {
+        return res.status(400).json({ message: 'El préstamo no está activo.' });
+      }
+
+      // Fuera de la transacción, como en `generate`: la cotización queda guardada en la quincena.
+      let usdRate = null;
+      if (loan.currency === 'USD' && Number(amount) > 0) {
+        usdRate = Number(period.usd_exchange_rate) || (await resolvePeriodUsdRate(period))?.rate || null;
+      }
+
+      const result = await sequelize.transaction(async (transaction) => {
+        // Bloqueo de la liquidación y del préstamo: dos cambios simultáneos imputarían dos veces.
+        const lockedEntry = await PayrollEntry.findByPk(entry.id, { transaction, lock: transaction.LOCK.UPDATE });
+        const lockedLoan = await Loan.findByPk(loan.id, { transaction, lock: transaction.LOCK.UPDATE });
+        const lockedBlocker = loanDeductionBlocker(lockedEntry, period);
+        if (lockedBlocker) throw new LoanCarryoverError(lockedBlocker);
+
+        const applied = await applyLoanDeduction({
+          entry: lockedEntry,
+          period,
+          loan: lockedLoan,
+          amount: round2(Number(amount)),
+          reason: reason || null,
+          userId: req.user?.id,
+          usdRate,
+          transaction,
+        });
+        return { ...applied, loan: lockedLoan };
+      });
+
+      return res.status(200).json({
+        data: {
+          amount_due: result.amount_due,
+          amount_paid: result.amount_paid,
+          carried: result.carried,
+          entry: {
+            id: result.entry.id,
+            loan_installments_deducted: result.entry.loan_installments_deducted,
+            net_amount: result.entry.net_amount,
+          },
+          loan: { id: result.loan.id, status: result.loan.status, remaining_balance: result.loan.remaining_balance },
+        },
+      });
+    } catch (error) {
+      if (error instanceof LoanCarryoverError) return res.status(error.status).json({ message: error.message });
+      console.error('Error changing loan deduction:', error);
+      return res.status(500).json({ message: 'Internal server error' });
     }
   },
 

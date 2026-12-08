@@ -2,7 +2,9 @@
 // Liquidación de un préstamo de cuota fija por baja del empleado (renuncia o despido) — NO es
 // cancelación anticipada por elección del empleado, esa no existe. La cuota que está corriendo
 // (o que quedó vencida sin descontarse) se cobra COMPLETA; las restantes, que todavía no llegaron
-// a su quincena, se liquidan cobrando solo el capital: el interés de esas se perdona.
+// a su quincena, se liquidan cobrando solo el capital: el interés de esas se perdona. Las de la
+// cola de saldos postergados (`kind: 'carryover'`) se cobran SIEMPRE completas, aunque venzan en
+// el futuro: son cuotas que ya se debían.
 //
 // Dos modos sobre la misma regla (PLAN_EGRESOS.md §6.2):
 //  - `previewLoanSettlement`: puro, cuánto se cobraría hoy. Lo usa el desglose del egreso.
@@ -57,7 +59,7 @@ function isCurrentOrPast(loan, installment, todayStr) {
  */
 function previewLoanSettlement(loan, installments, todayStr = todayLocalStr()) {
   const rows = installments.map((installment) => {
-    const full = isCurrentOrPast(loan, installment, todayStr);
+    const full = installment.kind === "carryover" || isCurrentOrPast(loan, installment, todayStr);
     const amount = full ? Number(installment.total_amount) : Number(installment.principal_amount);
     return {
       installment,
@@ -162,6 +164,9 @@ async function executeLoanSettlement({
   let totalChargedArs = 0;
   for (const { installment, amount, full } of chosen) {
     const amountArs = isUsd ? round2(amount * Number(usdRate)) : amount;
+    const label = installment.kind === "carryover"
+      ? `saldo postergado (cuota ${installment.installment_number})`
+      : `cuota ${installment.installment_number}/${loan.num_installments}`;
     const payment = await LoanPayment.create({
       loan_id: loan.id,
       loan_installment_id: installment.id,
@@ -170,7 +175,7 @@ async function executeLoanSettlement({
       exchange_rate: isUsd ? Number(usdRate) : null,
       amount_ars: isUsd ? amountArs : null,
       date: todayStr,
-      notes: notes || `Liquidación por baja — cuota ${installment.installment_number}/${loan.num_installments}${full ? "" : " (sin interés)"}`,
+      notes: notes || `Liquidación por baja — ${label}${full ? "" : " (sin interés)"}`,
       created_by: userId,
       updated_by: userId,
     }, { transaction });
@@ -179,6 +184,9 @@ async function executeLoanSettlement({
       status: "prepaid",
       deducted_at: todayStr,
       loan_payment_id: payment.id,
+      paid_amount: amount,
+      paid_principal_amount: installment.principal_amount,
+      paid_interest_amount: round2(amount - Number(installment.principal_amount)),
       ...(payrollEntryId ? { payroll_entry_id: payrollEntryId } : {}),
     }, { transaction });
 
