@@ -579,6 +579,7 @@ router.get("/payroll-adjustments", verifyToken, authPermission, payrollAdjustmen
 router.post("/payroll-adjustments", verifyToken, authPermission, payrollAdjustmentController.create);
 // Mismo permiso que cargar un ajuste a mano (primer segmento + POST): payroll_adjustments_write.
 router.post("/payroll-adjustments/bulk-deposits", verifyToken, authPermission, payrollAdjustmentController.bulkDeposits);
+router.post("/payroll-adjustments/loan-deduction", verifyToken, authPermission, payrollAdjustmentController.loanDeduction);
 router.put("/payroll-adjustments/:id", verifyToken, authPermission, payrollAdjustmentController.update);
 router.delete("/payroll-adjustments/:id", verifyToken, authPermission, payrollAdjustmentController.delete);
 

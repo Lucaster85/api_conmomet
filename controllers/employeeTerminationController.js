@@ -5,7 +5,7 @@ const { uploadToR2, deleteFromR2, userHasPermission } = require("../helpers");
 const { recordAudit } = require("../services/auditLogService");
 const { findCurrentTermination } = require("../services/terminationGuards");
 const { calculateTermination } = require("../services/terminationCalculationService");
-const { discardDraftEntry, formatPeriodLabel } = require("../services/payrollEntryDiscard");
+const { discardDraftEntry, formatPeriodLabel, PayrollEntryDiscardError } = require("../services/payrollEntryDiscard");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 const {
   findActiveAgreement, createAgreement, updateAgreement, cancelAgreement, payInstallment, findOverdueInstallments,
@@ -84,6 +84,9 @@ const findBlockingDraftEntries = (termination, transaction) =>
         },
       },
     ],
+    // De la más nueva a la más vieja: así se descartan sin que una quede cobrando saldos
+    // postergados de un préstamo que generó otra anterior (FLOWS.md §92).
+    order: [[{ model: db.PayPeriod, as: "payPeriod" }, "start_date", "DESC"]],
     transaction,
   });
 
@@ -458,6 +461,7 @@ module.exports = {
       return res.status(200).json({ data: await buildDetail(await loadTermination(termination.id), req) });
     } catch (error) {
       await t.rollback();
+      if (error instanceof PayrollEntryDiscardError) return res.status(error.status).json({ error: error.message });
       return sendServerError(res, error);
     }
   },

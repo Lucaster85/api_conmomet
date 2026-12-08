@@ -5,7 +5,7 @@
 // de Quincenas.
 const db = require("../models");
 const { recordAudit } = require("./auditLogService");
-const { round2 } = require("../helpers/payrollCalculations");
+const { revertLoanInstallments, rebuildCarryover, LoanCarryoverError } = require("./loanCarryover");
 const { findTerminationOfEntry } = require("./finalPayrollService");
 
 class PayrollEntryDiscardError extends Error {
@@ -52,43 +52,40 @@ async function discardDraftEntry(entry, { userId, trigger, transaction } = {}) {
     transaction,
   });
 
-  // Unificar las instancias del préstamo antes de tocar el saldo: una misma entry puede traer
-  // varias cuotas del mismo préstamo (atrasadas, o las dos cuotas del mes de un mensualizado), y
-  // sin esto cada `update` del remaining_balance pisaría al anterior.
-  const loansById = new Map();
-  const restoredByLoan = new Map();
+  // Agrupadas por préstamo, con una sola instancia de cada uno: una misma entry puede traer varias
+  // cuotas del mismo préstamo (atrasadas, o las dos cuotas del mes de un mensualizado) y con
+  // instancias separadas cada `update` del saldo pisaría al anterior.
+  const byLoan = new Map();
   for (const inst of installments) {
-    if (!loansById.has(inst.loan_id)) loansById.set(inst.loan_id, inst.loan);
-    if (inst.status === "deducted") {
-      restoredByLoan.set(inst.loan_id, round2((restoredByLoan.get(inst.loan_id) || 0) + Number(inst.principal_amount)));
-    }
+    if (!byLoan.has(inst.loan_id)) byLoan.set(inst.loan_id, { loan: inst.loan, installments: [] });
+    byLoan.get(inst.loan_id).installments.push(inst);
   }
 
+  // Cobradas, parciales y postergadas vuelven a pendientes; cualquier otra solo se desvincula.
   let revertedInstallments = 0;
-  for (const inst of installments) {
-    const wasDeducted = inst.status === "deducted";
-    await inst.update(
-      {
-        payroll_entry_id: null,
-        deducted_at: null,
-        loan_payment_id: null,
-        status: wasDeducted ? "scheduled" : inst.status,
-      },
-      { transaction }
-    );
-    if (wasDeducted) revertedInstallments += 1;
-  }
-
-  for (const [loanId, restored] of restoredByLoan) {
-    const loan = loansById.get(loanId);
-    if (loan.status === "cancelled") continue;
-    const newBalance = round2(Number(loan.remaining_balance) + restored);
-    const nextStatus = loan.status === "completed" && newBalance > 0 ? "active" : loan.status;
-    await loan.update({ remaining_balance: newBalance, status: nextStatus }, { transaction });
+  const revertedLoans = [];
+  for (const { loan, installments: loanInstallments } of byLoan.values()) {
+    const others = loanInstallments.filter((i) => !["deducted", "partial", "deferred"].includes(i.status));
+    for (const inst of others) {
+      await inst.update({ payroll_entry_id: null, deducted_at: null, loan_payment_id: null }, { transaction });
+    }
+    const reverted = await revertLoanInstallments(loan, loanInstallments, { transaction });
+    if (reverted > 0) revertedLoans.push(loan);
+    revertedInstallments += reverted;
   }
 
   // Va después de desvincular las cuotas: LoanInstallment.loan_payment_id es la FK que las ata.
   await db.LoanPayment.destroy({ where: { payroll_entry_id: entry.id }, transaction });
+
+  // Lo que esta liquidación había postergado (o cobrado de la cola) cambia los saldos postergados.
+  for (const loan of revertedLoans) {
+    try {
+      await rebuildCarryover(loan, { transaction });
+    } catch (error) {
+      if (error instanceof LoanCarryoverError) throw new PayrollEntryDiscardError(error.message, error.status);
+      throw error;
+    }
+  }
 
   // Mismo criterio que discardDraftFinalPayroll (finalPayrollService.js): sin desvincular,
   // computePendingAdvances trataría el adelanto como "ya contabilizado" aunque la entry desaparezca.
@@ -114,7 +111,7 @@ async function discardDraftEntry(entry, { userId, trigger, transaction } = {}) {
         gross_amount: entry.gross_amount,
         net_amount: entry.net_amount,
         reverted_installments: revertedInstallments,
-        restored_loans: restoredByLoan.size,
+        restored_loans: revertedLoans.length,
         unlinked_advances: unlinkedAdvances,
         trigger,
       },
