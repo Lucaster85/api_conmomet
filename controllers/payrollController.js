@@ -10,6 +10,7 @@ const { installmentDeductionAmount, buildPaymentNotes, refreshLoanStatus } = req
 const { resolvePeriodUsdRate } = require("../services/periodUsdRate");
 const { semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
+const { VACATION_PAY_MODES, getFixedSalaryVacationMode } = require("../helpers/vacationPayMode");
 const { INDEMNITY_LINE_TYPES, FinalPayrollError, findTerminationOfEntry, confirmFinalEntry, onFinalEntryPaid, computePendingDebt } = require("../services/finalPayrollService");
 const { todayArgentina, sacGenerationStartDate, loadSemesterEntries, hasSemesterEntry, computeEmployeeSac, buildSacAdjustmentLines } = require("../services/sacService");
 const { findCurrentTerminationsFor } = require("../services/terminationGuards");
@@ -58,7 +59,9 @@ async function generateFlexibleLines(emp, period, timeEntries, holidays, vacatio
     const baseHourRate = r2(equivalentMonthlySalary / divisor); // valor hora derivado del sueldo, mismo divisor que las extras (sin el x2.0)
     const HOURS_PER_DAY = 8;
 
-    // Vacation days (LCT Art. 155a): días hábiles ya cubiertos por el sueldo fijo, a descontar del "Sueldo base"
+    // Vacaciones: los días hábiles ya están cubiertos por el sueldo fijo, así que se descuentan del "Sueldo base"
+    // y se pagan en una línea aparte. Cuántos días paga esa línea depende de FIXED_SALARY_VACATION_MODE:
+    // "legal" (LCT art. 155a) paga los días corridos; "same_salary" solo los hábiles, y el total da el sueldo de siempre.
     const vacationDailyRate = r2(equivalentMonthlySalary / 25);
     const vacationCalendarDays = vacationAttendances.length;
     const vacationWorkingDays = vacationAttendances.filter(att => {
@@ -126,16 +129,19 @@ async function generateFlexibleLines(emp, period, timeEntries, holidays, vacatio
       }
     }
 
-    // Vacation pay for monthly employees (LCT Art. 155a): días corridos a salario/25.
-    // Los días hábiles ya cubiertos por el sueldo fijo se descontaron directo del "Sueldo base" arriba
-    // (para no mostrarle al operario un pago y un descuento por lo mismo).
-    if (vacationCalendarDays > 0 && monthlySalary > 0 && (isBiweeklyFixed || period.type === "second_half")) {
+    // Línea de vacaciones a sueldo/25: días corridos en "legal", días hábiles en "same_salary" (compensa exacto
+    // lo descontado). El descuento va directo en el "Sueldo base" de arriba, para no mostrarle al operario un
+    // pago y un descuento por lo mismo. Con "same_salary" y vacaciones solo en fin de semana no hay línea.
+    const vacationPaidDays = getFixedSalaryVacationMode() === VACATION_PAY_MODES.SAME_SALARY
+      ? vacationWorkingDays
+      : vacationCalendarDays;
+    if (vacationPaidDays > 0 && monthlySalary > 0 && (isBiweeklyFixed || period.type === "second_half")) {
       lines.push({
         concept_id: null,
         label: 'Vacaciones',
-        quantity: vacationCalendarDays,
+        quantity: vacationPaidDays,
         rate: vacationDailyRate,
-        subtotal: r2(vacationCalendarDays * vacationDailyRate),
+        subtotal: r2(vacationPaidDays * vacationDailyRate),
         line_type: 'vacation',
       });
     }

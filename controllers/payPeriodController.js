@@ -18,6 +18,43 @@ async function findUsdLoanPaymentsOfPeriod(periodId, transaction) {
   });
 }
 
+// Resumen de cada período `final` para el botón "Liquidaciones finales" de Quincenas: cuántas hay en
+// cada estado y cuántas quedan por revisar. Un egreso confirmado cuya liquidación todavía no se generó
+// también cuenta, en el período del mes del egreso (mismo criterio que ensureFinalPeriod).
+async function buildFinalSummaries(periods) {
+  const summaries = new Map(periods.map((p) => [p.id, { draft: 0, confirmed: 0, paid: 0, pending_generation: 0, to_review: 0 }]));
+  if (periods.length === 0) return summaries;
+
+  const [counts, pending] = await Promise.all([
+    db.PayrollEntry.findAll({
+      attributes: ["pay_period_id", "status", [db.sequelize.fn("COUNT", db.sequelize.col("id")), "total"]],
+      where: { pay_period_id: { [Op.in]: [...summaries.keys()] } },
+      group: ["pay_period_id", "status"],
+      raw: true,
+    }),
+    db.EmployeeTermination.findAll({
+      attributes: ["termination_date"],
+      where: { status: "confirmed", final_payroll_entry_id: null },
+      raw: true,
+    }),
+  ]);
+
+  for (const row of counts) {
+    summaries.get(row.pay_period_id)[row.status] = Number(row.total);
+  }
+
+  const periodIdByMonth = new Map(periods.map((p) => [`${p.year}-${String(p.month).padStart(2, "0")}`, p.id]));
+  for (const { termination_date } of pending) {
+    const summary = summaries.get(periodIdByMonth.get(String(termination_date).slice(0, 7)));
+    if (summary) summary.pending_generation += 1;
+  }
+
+  for (const summary of summaries.values()) {
+    summary.to_review = summary.draft + summary.confirmed + summary.pending_generation;
+  }
+  return summaries;
+}
+
 module.exports = {
   getAll: async (req, res) => {
     try {
@@ -31,7 +68,9 @@ module.exports = {
         include: [{ model: db.User, as: "closedBy", attributes: ["id", "name", "lastname"] }],
         order: [["year", "DESC"], ["month", "DESC"], ["type", "DESC"]],
       });
-      return res.status(200).json({ count, data: rows });
+      const summaries = await buildFinalSummaries(rows.filter((p) => p.type === "final"));
+      const data = rows.map((p) => (summaries.has(p.id) ? { ...p.toJSON(), final_summary: summaries.get(p.id) } : p));
+      return res.status(200).json({ count, data });
     } catch (error) {
       return sendServerError(res, error);
     }
