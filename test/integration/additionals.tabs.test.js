@@ -83,6 +83,15 @@ describe("GET /additionals?tab", () => {
     expect(res.body.counts).toEqual({ active: 1, to_budget: 1, sent: 0, approved: 0, cancelled: 0 });
   });
 
+  it("la ficha informa en qué etapa está", async () => {
+    const actor = await createActor({ permissions: ["additionals_read"] });
+    const { sent } = await seed(actor);
+
+    const res = await as(actor).get(`/additionals/${sent.id}`);
+
+    expect(res.body.data.stage).toBe("sent");
+  });
+
   it("rechaza una pestaña inexistente", async () => {
     const actor = await createActor({ permissions: ["additionals_read"] });
     const res = await as(actor).get("/additionals?tab=facturados");

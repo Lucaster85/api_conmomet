@@ -157,6 +157,8 @@ async function loadDetail(id, user, transaction) {
 
   const current = pickCurrentBudget(budgets);
   data.current_budget = budgetSummary(current);
+  // Para que "volver" desde la ficha abra la pestaña donde está (FLOWS.md §96).
+  data.stage = additionalStage(data.status, current?.status);
   data.current_budget_items = current ? await loadMaterialItems(current.id, user) : [];
   // El resto de los presupuestos del adicional (rechazados), del más nuevo al más viejo: queda
   // registro de qué versión rechazó el cliente y por qué.
