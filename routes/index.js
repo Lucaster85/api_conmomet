@@ -53,6 +53,7 @@ const materialProviderController = require("../controllers/materialProviderContr
 const additionalController = require("../controllers/additionalController");
 const projectLogController = require("../controllers/projectLogController");
 const budgetController = require("../controllers/budgetController");
+const budgetAttachmentController = require("../controllers/budgetAttachmentController");
 const quoteRequestController = require("../controllers/quoteRequestController");
 const invoiceController = require("../controllers/invoiceController");
 const fceController = require("../controllers/fceController");
@@ -442,6 +443,10 @@ router.get("/budgets", verifyToken, authPermission, budgetController.getAll);
 router.get("/budgets/:id", verifyToken, authPermission, budgetController.get);
 router.post("/budgets", verifyToken, authPermission, budgetController.create);
 router.put("/budgets/:id", verifyToken, authPermission, budgetController.update);
+// Archivos externos del presupuesto (FLOWS.md §97). Permisos explícitos: por ruta pediría budgets_write /
+// budgets_delete y adjuntar es modificar; budget_prices_read porque el archivo trae los precios.
+router.post("/budgets/:id/attachments", verifyToken, requirePermission("budgets_update"), requirePermission("budget_prices_read"), billingFilesUpload, budgetAttachmentController.create);
+router.delete("/budgets/:id/attachments/:attachmentId", verifyToken, requirePermission("budgets_update"), requirePermission("budget_prices_read"), budgetAttachmentController.destroy);
 router.delete("/budgets/:id", verifyToken, authPermission, budgetController.destroy);
 // Presencia ("Juan Pérez está editando esto"): heartbeat del diálogo de edición. PUT (no POST
 // ni DELETE) a propósito — authPermission deriva el permiso del primer segmento + método, y

@@ -6,6 +6,7 @@ module.exports = () => {
   class Budget extends Model {
     static associate(models) {
       Budget.belongsTo(models.Client, { foreignKey: "client_id", as: "client" });
+      Budget.hasMany(models.BudgetAttachment, { foreignKey: "budget_id", as: "attachments" });
       Budget.belongsTo(models.Plant, { foreignKey: "plant_id", as: "plant" });
       Budget.belongsTo(models.Project, { foreignKey: "project_id", as: "project" });
       Budget.belongsTo(models.Project, { foreignKey: "parent_project_id", as: "parentProject" });

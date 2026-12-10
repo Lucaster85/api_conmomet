@@ -259,6 +259,13 @@ const budgetDetailInclude = [
     // Mismo motivo que en laborLines (ver saveMaterialItems).
     order: [["id", "ASC"]],
   },
+  // Archivos externos (FLOWS.md §97). `separate`: otra hasMany en el mismo JOIN multiplicaría filas.
+  {
+    model: db.BudgetAttachment, as: "attachments", separate: true,
+    attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+    include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+    order: [["id", "ASC"]],
+  },
 ];
 
 /**
@@ -324,6 +331,9 @@ async function withTotals(budgetInstance, user) {
   // gatea solo la mano de obra (+ total general y bonificación); los precios y el margen de los
   // materiales los ve cualquiera con acceso a Presupuestos.
   applyPriceVisibility(data, user);
+  // El documento externo es el presupuesto completo, con precios: sin permiso de precios no se ve
+  // (mismo criterio que el botón Imprimir, FLOWS.md §97).
+  if (!userHasPermission(user, "budget_prices_read")) delete data.attachments;
 
   return data;
 }
