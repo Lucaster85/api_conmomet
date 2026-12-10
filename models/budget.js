@@ -158,6 +158,12 @@ module.exports = () => {
       references: { model: "QuoteRequests", key: "id" },
       comment: "Pedido de Cotización que originó este presupuesto (opcional — un presupuesto se puede seguir creando sin PC)",
     },
+    unify_print_items: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: false,
+      comment: "Presentación: mano de obra y materiales en un ítem cada uno al imprimir/exportar (FLOWS.md §97)",
+    },
     revision: {
       type: DataTypes.INTEGER,
       allowNull: false,

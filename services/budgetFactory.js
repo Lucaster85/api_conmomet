@@ -61,6 +61,7 @@ async function duplicateBudget(original, overrides, user, transaction) {
     end_date: original.end_date,
     validity_days: original.validity_days,
     notes: original.notes,
+    unify_print_items: original.unify_print_items,
     quote_request_id: quoteRequest ? quoteRequest.id : null,
     status: "draft",
     created_by: user.id,

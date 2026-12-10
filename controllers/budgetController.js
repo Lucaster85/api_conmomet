@@ -946,6 +946,36 @@ module.exports = {
     }
   },
 
+  // PUT /budgets/:id/print-options (FLOWS.md §97). Es solo presentación: vale en cualquier estado (enviado y
+  // aprobado también se imprimen) y no toca `revision`, así no pisa a quien esté editando (§35).
+  setPrintOptions: async (req, res) => {
+    const { unify_print_items: unify } = req.body;
+    try {
+      if (typeof unify !== "boolean") return res.status(400).json({ error: "unify_print_items debe ser verdadero o falso." });
+      const budget = await db.Budget.findByPk(req.params.id);
+      if (!budget) return res.status(404).json({ error: "Presupuesto no encontrado." });
+
+      const previous = !!budget.unify_print_items;
+      if (previous !== unify) {
+        await budget.update({ unify_print_items: unify });
+        await recordAudit({
+          entityType: "Budget",
+          entityId: budget.id,
+          action: "update",
+          fieldChanged: "unify_print_items",
+          previousValue: previous,
+          newValue: unify,
+          userId: req.user?.id,
+        });
+      }
+
+      const fullBudget = await db.Budget.findByPk(budget.id, { include: budgetDetailInclude });
+      return res.status(200).json({ data: await withTotals(fullBudget, req.user) });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
   applyDiscount: async (req, res) => {
     const { id } = req.params;
     const { labor_discount_percent, material_discount_percent } = req.body;
