@@ -21,6 +21,21 @@ function pickCurrentBudget(budgets) {
   return sorted.find((b) => b.status !== "rejected") || sorted[0] || null;
 }
 
+// Pestañas del listado de Adicionales (FLOWS.md §96).
+const ADDITIONAL_STAGES = ["active", "to_budget", "sent", "approved", "cancelled"];
+
+/**
+ * Etapa de un adicional = estado del trabajo + estado del presupuesto vigente. No se guarda: se
+ * calcula. Manda el trabajo: mientras no esté completado es "active", aunque ya tenga el presupuesto
+ * enviado o aprobado. Completado y rechazado (o sin presupuesto) vuelve a "to_budget".
+ */
+function additionalStage(projectStatus, budgetStatus) {
+  if (projectStatus === "cancelled") return "cancelled";
+  if (projectStatus !== "completed") return "active";
+  if (budgetStatus === "sent" || budgetStatus === "approved") return budgetStatus;
+  return "to_budget";
+}
+
 async function getCurrentAdditionalBudget(projectId, transaction, options = {}) {
   const base = { order: [["created_at", "DESC"], ["id", "DESC"]], transaction, ...options };
   const live = await db.Budget.findOne({ ...base, where: { project_id: projectId, status: { [Op.ne]: "rejected" } } });
@@ -49,4 +64,7 @@ async function syncAdditionalBudget(project, transaction) {
   return budget;
 }
 
-module.exports = { pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget };
+module.exports = {
+  ADDITIONAL_STAGES, additionalStage,
+  pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget,
+};
