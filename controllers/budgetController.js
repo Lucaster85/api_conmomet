@@ -259,6 +259,13 @@ const budgetDetailInclude = [
     // Mismo motivo que en laborLines (ver saveMaterialItems).
     order: [["id", "ASC"]],
   },
+  // Archivos externos (FLOWS.md §97). `separate`: otra hasMany en el mismo JOIN multiplicaría filas.
+  {
+    model: db.BudgetAttachment, as: "attachments", separate: true,
+    attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+    include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+    order: [["id", "ASC"]],
+  },
 ];
 
 /**
@@ -324,6 +331,9 @@ async function withTotals(budgetInstance, user) {
   // gatea solo la mano de obra (+ total general y bonificación); los precios y el margen de los
   // materiales los ve cualquiera con acceso a Presupuestos.
   applyPriceVisibility(data, user);
+  // El documento externo es el presupuesto completo, con precios: sin permiso de precios no se ve
+  // (mismo criterio que el botón Imprimir, FLOWS.md §97).
+  if (!userHasPermission(user, "budget_prices_read")) delete data.attachments;
 
   return data;
 }
@@ -928,6 +938,36 @@ module.exports = {
         newValue: parsed.value,
         userId: req.user?.id,
       });
+
+      const fullBudget = await db.Budget.findByPk(budget.id, { include: budgetDetailInclude });
+      return res.status(200).json({ data: await withTotals(fullBudget, req.user) });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
+  // PUT /budgets/:id/print-options (FLOWS.md §97). Es solo presentación: vale en cualquier estado (enviado y
+  // aprobado también se imprimen) y no toca `revision`, así no pisa a quien esté editando (§35).
+  setPrintOptions: async (req, res) => {
+    const { unify_print_items: unify } = req.body;
+    try {
+      if (typeof unify !== "boolean") return res.status(400).json({ error: "unify_print_items debe ser verdadero o falso." });
+      const budget = await db.Budget.findByPk(req.params.id);
+      if (!budget) return res.status(404).json({ error: "Presupuesto no encontrado." });
+
+      const previous = !!budget.unify_print_items;
+      if (previous !== unify) {
+        await budget.update({ unify_print_items: unify });
+        await recordAudit({
+          entityType: "Budget",
+          entityId: budget.id,
+          action: "update",
+          fieldChanged: "unify_print_items",
+          previousValue: previous,
+          newValue: unify,
+          userId: req.user?.id,
+        });
+      }
 
       const fullBudget = await db.Budget.findByPk(budget.id, { include: budgetDetailInclude });
       return res.status(200).json({ data: await withTotals(fullBudget, req.user) });
