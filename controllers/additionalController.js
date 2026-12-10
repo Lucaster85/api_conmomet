@@ -9,7 +9,10 @@ const { sumConsumedHoursByType, buildHourBuckets } = require("../services/projec
 const { generateAdditionalCode, buildRubroHoursBreakdown, replaceProjectHourBudgets } = require("../services/projectFactory");
 const { generateBudgetNumber, duplicateBudget } = require("../services/budgetFactory");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
-const { pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget } = require("../services/additionalBudgetService");
+const {
+  ADDITIONAL_STAGES, additionalStage,
+  pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget,
+} = require("../services/additionalBudgetService");
 const {
   parseAssigneeIds, parseComment, validateAssignees, recordAssignment, notifyAssignment,
 } = require("../services/additionalAssignmentService");
@@ -48,7 +51,7 @@ const projectInclude = [
     // revision/last_edited_by/last_edited_at: control de concurrencia (ver FLOWS.md §35) —
     // sin esto en la whitelist, Sequelize nunca las trae, budgetSummary() las sirve undefined,
     // y el frontend termina mandando un PUT sin revision ("Falta revision.").
-    attributes: ["id", "number", "status", "currency", "createdAt", "sent_at", "rejected_at", "rejection_reason", "revision", "last_edited_by", "last_edited_at"],
+    attributes: ["id", "number", "status", "currency", "createdAt", "sent_at", "approved_at", "rejected_at", "rejection_reason", "revision", "last_edited_by", "last_edited_at"],
   },
 ];
 
@@ -60,6 +63,7 @@ const budgetSummary = (budget) => (budget ? {
   rejection_reason: budget.rejection_reason || null,
   rejected_at: budget.rejected_at || null,
   sent_at: budget.sent_at || null,
+  approved_at: budget.approved_at || null,
   // Control de concurrencia (ver FLOWS.md §35): PUT /additionals/:id/materials la exige.
   revision: budget.revision,
 } : null);
@@ -153,6 +157,8 @@ async function loadDetail(id, user, transaction) {
 
   const current = pickCurrentBudget(budgets);
   data.current_budget = budgetSummary(current);
+  // Para que "volver" desde la ficha abra la pestaña donde está (FLOWS.md §96).
+  data.stage = additionalStage(data.status, current?.status);
   data.current_budget_items = current ? await loadMaterialItems(current.id, user) : [];
   // El resto de los presupuestos del adicional (rechazados), del más nuevo al más viejo: queda
   // registro de qué versión rechazó el cliente y por qué.
@@ -181,10 +187,16 @@ async function respondWithDetail(res, status, id, user) {
 module.exports = {
   getAll: async (req, res) => {
     try {
-      const { client_id, status, has_parent, q, pending_budget_for_me, assigned_to_me, include_closed } = req.query;
+      const { client_id, status, has_parent, q, pending_budget_for_me, assigned_to_me, include_closed, tab } = req.query;
+      if (tab !== undefined && !ADDITIONAL_STAGES.includes(tab)) {
+        return res.status(400).json({ error: "Pestaña inválida." });
+      }
       const where = { is_additional: true };
       if (client_id) where.client_id = client_id;
-      if (status) where.status = status;
+      // Con `tab` (FLOWS.md §96) no se filtra por estado acá: la etapa depende también del presupuesto
+      // vigente y los contadores necesitan todas las filas. `status`/`include_closed` se ignoran.
+      if (tab) { /* sin filtro de estado */ }
+      else if (status) where.status = status;
       // "Adicionales para presupuestar" (tablero) pide puntualmente los completados — no es el
       // listado general, así que no hereda el "ocultar terminados" por defecto.
       else if (pending_budget_for_me === "true") where.status = "completed";
@@ -203,6 +215,7 @@ module.exports = {
         const budgets = row.budgets || [];
         delete row.budgets;
         row.current_budget = budgetSummary(pickCurrentBudget(budgets));
+        row.stage = additionalStage(row.status, row.current_budget?.status);
         row.consumed_hours_own = sumHours(hoursMap.get(project.id));
         row.last_assignment = lastAssignments.get(project.id) || null;
         return row;
@@ -217,12 +230,18 @@ module.exports = {
           && row.current_budget?.status === "draft");
       }
       // Tarjeta "Adicionales asignados a vos" y filtro "Asignados a mí" (FLOWS.md §88): en curso y el
-      // usuario es responsable. En memoria, para no recortar el array de responsables.
+      // usuario es responsable. En memoria, para no recortar el array de responsables. Con `tab` solo
+      // filtra por responsable: la etapa la decide la pestaña.
       if (assigned_to_me === "true") {
-        data = data.filter((row) => ["draft", "active", "paused"].includes(row.status)
+        data = data.filter((row) => (tab || row.stage === "active")
           && (row.budgetAssignees || []).some((u) => u.id === req.user.id));
       }
-      return res.status(200).json({ data });
+      if (!tab) return res.status(200).json({ data });
+
+      // Los contadores respetan los demás filtros (cliente, padre, búsqueda, asignados a mí).
+      const counts = Object.fromEntries(ADDITIONAL_STAGES.map((stage) => [stage, 0]));
+      data.forEach((row) => { counts[row.stage] += 1; });
+      return res.status(200).json({ data: data.filter((row) => row.stage === tab), counts });
     } catch (error) {
       return sendServerError(res, error);
     }
