@@ -89,22 +89,32 @@ const ocaInclude = [
   { model: db.Project, as: "project", attributes: ["id", "code", "name"] },
 ];
 
-/** OCAs aprobadas de un cliente con su importe, lo que les falta y la factura que las cobra (para elegirlas al armar una factura). */
-async function listBillableOcas(clientId) {
-  const ocas = await db.Oca.findAll({ where: { client_id: clientId, status: "aprobado" }, include: ocaInclude, order: [["date", "ASC"], ["id", "ASC"]] });
+/**
+ * OCAs aprobadas con su importe, lo que les falta y la factura que las cobra: para elegirlas al armar una factura (de un cliente) y para la pestaña "OCAs por
+ * facturar" de Facturación (de todos los clientes, FLOWS.md §99).
+ * @param {{ clientId?: number|null, type?: 'man_hours'|'crane_hours'|null, includeBilled?: boolean, onlyBillable?: boolean }} filters
+ *   Sin `clientId` lista las de todos los clientes. `includeBilled` (por defecto sí) trae también las que ya tienen una factura vigente; `onlyBillable` deja
+ *   solo las que se pueden facturar ahora.
+ */
+async function listBillableOcas({ clientId = null, type = null, includeBilled = true, onlyBillable = false } = {}) {
+  const where = { status: "aprobado" };
+  if (clientId) where.client_id = clientId;
+  if (type) where.type = type;
+  const ocas = await db.Oca.findAll({ where, include: ocaInclude, order: [["date", "ASC"], ["id", "ASC"]] });
   const invoices = await liveInvoicesByOca(ocas.map((o) => o.id));
-  return ocas.map((oca) => {
+  const rows = ocas.map((oca) => {
     const plain = oca.toJSON();
     const { net } = computeOcaNet(plain);
     const materials = computeOcaMaterialsTotal(plain);
     const invoice = invoices.get(oca.id) || null;
     const problems = billingProblems(plain);
     return {
-      id: oca.id, number: oca.number, type: oca.type, date: oca.date, client_id: oca.client_id, project: plain.project || null,
+      id: oca.id, number: oca.number, type: oca.type, date: oca.date, client_id: oca.client_id, client: plain.client || null, project: plain.project || null,
       requires_budget: oca.requires_budget, budget_status: oca.budget_status, hourly_rate: oca.hourly_rate === null ? null : Number(oca.hourly_rate),
       hours: summarizeHours(plain), materials_total: materials.total, net_amount: net, problems, invoice, billable: problems.length === 0 && !invoice,
     };
   });
+  return rows.filter((row) => (includeBilled || !row.invoice) && (!onlyBillable || row.billable));
 }
 
 /**

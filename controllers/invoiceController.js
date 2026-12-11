@@ -815,9 +815,18 @@ module.exports = {
   // (invoices_read): quien factura no necesita ocas_read para elegirlas.
   billableOcas: async (req, res) => {
     try {
-      const clientId = Number(req.query.client_id);
-      if (!Number.isInteger(clientId) || clientId < 1) throw fail("Indicá el cliente.");
-      return res.status(200).json({ data: await ocaBilling.listBillableOcas(clientId) });
+      // Todo es opcional (FLOWS.md §99): sin cliente lista las OCA de todos (pestaña "OCAs por facturar"); "Nueva factura" sigue pidiendo las de un cliente.
+      const { client_id, type, include_billed, only_billable } = req.query;
+      let clientId = null;
+      if (client_id !== undefined && client_id !== "") {
+        clientId = Number(client_id);
+        if (!Number.isInteger(clientId) || clientId < 1) throw fail("El cliente no es válido.");
+      }
+      if (type && !["man_hours", "crane_hours"].includes(type)) throw fail("El tipo de OCA no es válido.");
+      const data = await ocaBilling.listBillableOcas({
+        clientId, type: type || null, includeBilled: include_billed !== "false", onlyBillable: only_billable === "true",
+      });
+      return res.status(200).json({ data });
     } catch (error) {
       return sendError(res, error);
     }

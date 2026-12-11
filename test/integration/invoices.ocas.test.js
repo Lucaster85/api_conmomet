@@ -53,12 +53,59 @@ describe("OCAs facturables", () => {
     expect(res.body.data.filter((o) => !o.billable).map((o) => o.problems.length)).toEqual([1, 1]);
   });
 
-  it("otro cliente no ve estas OCA, y pide el cliente", async () => {
+  it("otro cliente no ve estas OCA, y el cliente tiene que ser válido si se manda", async () => {
     const ctx = await setup();
     await createOca(ctx);
     const other = await createClient();
     expect((await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${other.id}`)).body.data).toEqual([]);
-    expect((await as(ctx.actor).get("/invoices/billable-ocas")).status).toBe(400);
+    expect((await as(ctx.actor).get("/invoices/billable-ocas?client_id=abc")).status).toBe(400);
+  });
+
+  describe("pestaña OCAs por facturar (sin cliente, FLOWS.md §99)", () => {
+    it("sin cliente lista las OCA de todos, con el cliente de cada una", async () => {
+      const ctx = await setup();
+      const other = await setup();
+      const mine = await createOca(ctx);
+      const theirs = await createOca(other);
+      await createOca(ctx, { status: "pendiente" });
+      const res = await as(ctx.actor).get("/invoices/billable-ocas");
+      expect(res.status).toBe(200);
+      expect(res.body.data.map((o) => o.id).sort()).toEqual([mine.id, theirs.id].sort());
+      expect(res.body.data.find((o) => o.id === mine.id).client).toMatchObject({ id: ctx.client.id, razonSocial: ctx.client.razonSocial });
+    });
+
+    it("filtra por cliente y por tipo, y rechaza un tipo inválido", async () => {
+      const ctx = await setup();
+      const other = await setup();
+      const man = await createOca(ctx);
+      const crane = await createOca(ctx, { type: "crane_hours" }, { vehicle_id: null });
+      await createOca(other);
+      const byClient = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}`);
+      expect(byClient.body.data.map((o) => o.id).sort()).toEqual([man.id, crane.id].sort());
+      const byType = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}&type=crane_hours`);
+      expect(byType.body.data.map((o) => o.id)).toEqual([crane.id]);
+      expect((await as(ctx.actor).get("/invoices/billable-ocas?type=otro")).status).toBe(400);
+    });
+
+    it("include_billed=false deja afuera las que ya tienen factura vigente; por defecto vienen todas", async () => {
+      const ctx = await setup();
+      const billed = await createOca(ctx);
+      const free = await createOca(ctx);
+      expect((await post(ctx.actor, { lines: [{ oca_id: billed.id }] })).status).toBe(201);
+      const all = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}`);
+      expect(all.body.data.map((o) => o.id).sort()).toEqual([billed.id, free.id].sort());
+      const pending = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}&include_billed=false`);
+      expect(pending.body.data.map((o) => o.id)).toEqual([free.id]);
+    });
+
+    it("only_billable=true deja solo las que se pueden facturar ahora", async () => {
+      const ctx = await setup();
+      const ok = await createOca(ctx);
+      await createOca(ctx, { hourly_rate: null });
+      await createOca(ctx, { requires_budget: true, budget_status: "presentado" });
+      const res = await as(ctx.actor).get("/invoices/billable-ocas?only_billable=true&include_billed=false");
+      expect(res.body.data.map((o) => o.id)).toEqual([ok.id]);
+    });
   });
 });
 
