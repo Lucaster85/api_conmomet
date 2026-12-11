@@ -157,6 +157,22 @@ describe("GET /projects — quote_request en cada fila", () => {
   });
 });
 
+describe("GET /projects — N° Pres. Cliente en budget (columna Presupuesto, §98)", () => {
+  it("con budgets_read cada fila trae el N° del cliente, o null si no lo tiene", async () => {
+    const actor = await createActor({ permissions: ["projects_read", "budgets_read"] });
+    const con = await fixture(actor, { budgetOverrides: { client_budget_number: "OC-777" } });
+    const sin = await fixture(actor);
+
+    const res = await as(actor).get("/projects");
+
+    const row = (id) => res.body.data.find((p) => p.id === id);
+    expect(row(con.project.id).budget).toEqual({
+      id: con.budget.id, number: con.budget.number, status: "approved", client_budget_number: "OC-777",
+    });
+    expect(row(sin.project.id).budget.client_budget_number).toBeNull();
+  });
+});
+
 describe("GET /projects/:id — quote_request en el detalle", () => {
   it("devuelve la PC sin budgets_read", async () => {
     const actor = await createActor({ permissions: ["projects_read"] });
