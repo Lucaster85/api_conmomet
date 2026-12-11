@@ -126,17 +126,17 @@ module.exports = {
       }
       const hourBucketsMap = await buildHourBuckets([...allRelevantIds]);
 
-      // Presupuesto vinculado (solo número/id/estado, sin montos) — igual que en el detalle,
+      // Presupuesto vinculado (solo id/número/estado/N° del cliente, sin montos) — igual que en el detalle,
       // gateado por budgets_read. Para el flag/acceso directo en el listado de Proyectos.
       const budgetsByProjectId = new Map();
       if (userHasPermission(req.user, "budgets_read") && projects.length > 0) {
         const linkedBudgets = await db.Budget.findAll({
           where: { project_id: { [Op.in]: projects.map((p) => p.id) } },
-          attributes: ["id", "number", "status", "project_id"],
+          attributes: ["id", "number", "status", "client_budget_number", "project_id"],
           raw: true,
         });
         for (const b of linkedBudgets) {
-          budgetsByProjectId.set(b.project_id, { id: b.id, number: b.number, status: b.status });
+          budgetsByProjectId.set(b.project_id, { id: b.id, number: b.number, status: b.status, client_budget_number: b.client_budget_number });
         }
       }
 
