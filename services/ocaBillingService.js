@@ -92,11 +92,11 @@ const ocaInclude = [
 /**
  * OCAs aprobadas con su importe, lo que les falta y la factura que las cobra: para elegirlas al armar una factura (de un cliente) y para la pestaña "OCAs por
  * facturar" de Facturación (de todos los clientes, FLOWS.md §99).
- * @param {{ clientId?: number|null, type?: 'man_hours'|'crane_hours'|null, includeBilled?: boolean, onlyBillable?: boolean }} filters
+ * @param {{ clientId?: number|null, type?: 'man_hours'|'crane_hours'|null, includeBilled?: boolean, onlyBillable?: boolean, q?: string }} filters
  *   Sin `clientId` lista las de todos los clientes. `includeBilled` (por defecto sí) trae también las que ya tienen una factura vigente; `onlyBillable` deja
- *   solo las que se pueden facturar ahora.
+ *   solo las que se pueden facturar ahora; `q` busca por N° de OCA, cliente o proyecto (sin distinguir mayúsculas ni acentos).
  */
-async function listBillableOcas({ clientId = null, type = null, includeBilled = true, onlyBillable = false } = {}) {
+async function listBillableOcas({ clientId = null, type = null, includeBilled = true, onlyBillable = false, q = "" } = {}) {
   const where = { status: "aprobado" };
   if (clientId) where.client_id = clientId;
   if (type) where.type = type;
@@ -114,7 +114,10 @@ async function listBillableOcas({ clientId = null, type = null, includeBilled = 
       hours: summarizeHours(plain), materials_total: materials.total, net_amount: net, problems, invoice, billable: problems.length === 0 && !invoice,
     };
   });
-  return rows.filter((row) => (includeBilled || !row.invoice) && (!onlyBillable || row.billable));
+  const fold = (text) => String(text || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const needle = fold(q).trim();
+  const matches = (row) => !needle || fold([row.number, row.client && row.client.razonSocial, row.project && row.project.code, row.project && row.project.name].join(" ")).includes(needle);
+  return rows.filter((row) => (includeBilled || !row.invoice) && (!onlyBillable || row.billable) && matches(row));
 }
 
 /**

@@ -98,6 +98,18 @@ describe("OCAs facturables", () => {
       expect(pending.body.data.map((o) => o.id)).toEqual([free.id]);
     });
 
+    it("q busca por N° de OCA, cliente o proyecto", async () => {
+      const ctx = await setup();
+      const other = await setup();
+      const mine = await createOca(ctx);
+      const theirs = await createOca(other);
+      const byNumber = await as(ctx.actor).get(`/invoices/billable-ocas?q=${encodeURIComponent(mine.number)}`);
+      expect(byNumber.body.data.map((o) => o.id)).toEqual([mine.id]);
+      const byProject = await as(ctx.actor).get(`/invoices/billable-ocas?q=${encodeURIComponent(other.project.code.toLowerCase())}`);
+      expect(byProject.body.data.map((o) => o.id)).toEqual([theirs.id]);
+      expect((await as(ctx.actor).get("/invoices/billable-ocas?q=no-existe-xyz")).body.data).toEqual([]);
+    });
+
     it("only_billable=true deja solo las que se pueden facturar ahora", async () => {
       const ctx = await setup();
       const ok = await createOca(ctx);
