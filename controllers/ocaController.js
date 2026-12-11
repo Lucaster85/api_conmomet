@@ -4,6 +4,7 @@ const db = require("../models");
 const { liveInvoicesByOca } = require("../services/ocaBillingService");
 const { uploadToR2, userHasPermission } = require("../helpers");
 const { notifyOcaBudgetPending } = require("../helpers/ocaBudgetNotice");
+const { computeOcaMaterialsTotal } = require("../helpers/ocaMaterialsTotal");
 
 /**
  * Valor de referencia de la hora por cliente para presupuestos de OCA de horas hombre —
@@ -118,7 +119,8 @@ module.exports = {
       const billed = await liveInvoicesByOca(ocas.map((o) => o.id));
       const data = ocas.map((oca) => {
         const invoice = billed.get(oca.id);
-        return { ...oca.toJSON(), billed_invoice: invoice ? { id: invoice.id, cbte_tipo: invoice.cbte_tipo, pos_number: invoice.pos_number, number: invoice.number, arca_status: invoice.arca_status } : null };
+        const materials = computeOcaMaterialsTotal(oca.toJSON());
+        return { ...oca.toJSON(), materials_margin: materials.margin, materials_total: materials.total, billed_invoice: invoice ? { id: invoice.id, cbte_tipo: invoice.cbte_tipo, pos_number: invoice.pos_number, number: invoice.number, arca_status: invoice.arca_status } : null };
       });
 
       return res.status(200).json({ count: data.length, data });
@@ -1328,6 +1330,56 @@ module.exports = {
     }
   },
 
+  // Precio general de los materiales de la OCA (FLOWS.md §99): un solo valor para todos los materiales, con margen en % o en monto (misma idea que el margen de los
+  // materiales de Presupuestos). Solo horas hombre y solo si la OCA tiene materiales cargados. Gateado por budget_prices_read, igual que el valor hora; no pasa por
+  // syncOcaClientRate: es el precio de esta OCA puntual, no un valor de referencia del cliente.
+  setMaterialsPrice: async (req, res) => {
+    if (!userHasPermission(req.user, "budget_prices_read")) {
+      return res.status(403).json({ error: "No tiene permiso para cargar el precio de los materiales de la OCA." });
+    }
+    const { id } = req.params;
+    const { materials_cost, margin_type, margin_value } = req.body;
+
+    try {
+      const oca = await db.Oca.findByPk(id, { include: [{ model: db.OcaMaterialItem, as: "materialItems" }] });
+      if (!oca) return res.status(404).json({ error: "OCA no encontrada." });
+      if (oca.type !== "man_hours") {
+        return res.status(400).json({ error: "El precio de materiales solo aplica a OCAs de horas hombre." });
+      }
+      if (oca.materialItems.length === 0) {
+        return res.status(400).json({ error: "La OCA no tiene materiales cargados." });
+      }
+      if (["presentado", "aprobado"].includes(oca.budget_status)) {
+        return res.status(400).json({ error: "No se puede modificar el precio mientras el presupuesto está presentado o aprobado — rechazalo para poder corregirlo." });
+      }
+
+      const cost = Number(materials_cost);
+      if (materials_cost === undefined || materials_cost === null || materials_cost === "" || !Number.isFinite(cost) || cost <= 0) {
+        return res.status(400).json({ error: "El precio de los materiales es obligatorio y debe ser mayor a cero." });
+      }
+      if (!["percent", "amount"].includes(margin_type)) {
+        return res.status(400).json({ error: "El margen tiene que ser un porcentaje o un monto." });
+      }
+      const value = margin_value === undefined || margin_value === null || margin_value === "" ? 0 : Number(margin_value);
+      if (!Number.isFinite(value) || value < 0) {
+        return res.status(400).json({ error: "El margen no puede ser negativo." });
+      }
+
+      await oca.update({
+        materials_cost: cost,
+        materials_margin_type: margin_type,
+        materials_margin_value: value,
+        budget_status: oca.budget_status || "pendiente",
+      });
+
+      const updated = await db.Oca.findByPk(id, { include: [{ model: db.OcaMaterialItem, as: "materialItems" }] });
+      const materials = computeOcaMaterialsTotal(updated.toJSON());
+      return res.status(200).json({ data: { ...updated.toJSON(), materials_margin: materials.margin, materials_total: materials.total } });
+    } catch (error) {
+      return sendServerError(res, error);
+    }
+  },
+
   // Corrección "a posteriori" del flag requires_budget — por si quien aprobó se equivocó u
   // olvidó tildarlo. La hace quien ya puede aprobar remitos (ocas_update), no hace falta permiso
   // de precios: es una decisión sobre si esta OCA necesita presupuesto, no sobre el precio en sí.
@@ -1365,7 +1417,7 @@ module.exports = {
     const { id } = req.params;
 
     try {
-      const oca = await db.Oca.findByPk(id, { include: [{ model: db.OcaLine, as: "lines" }] });
+      const oca = await db.Oca.findByPk(id, { include: [{ model: db.OcaLine, as: "lines" }, { model: db.OcaMaterialItem, as: "materialItems" }] });
       if (!oca) return res.status(404).json({ error: "OCA no encontrada." });
       if (!oca.requires_budget) {
         return res.status(400).json({ error: "Esta OCA no está marcada como que requiere presupuesto." });
@@ -1378,6 +1430,10 @@ module.exports = {
         : oca.lines.some((l) => l.vehicle_id) && oca.lines.every((l) => !l.vehicle_id || !!l.hourly_rate);
       if (!priceLoaded) {
         return res.status(400).json({ error: "Cargá el valor de la hora antes de presentar el presupuesto." });
+      }
+      // Con materiales cargados, su precio también es obligatorio (FLOWS.md §99); sin materiales no se pide.
+      if (oca.type === "man_hours" && oca.materialItems.length > 0 && !computeOcaMaterialsTotal(oca.toJSON()).priced) {
+        return res.status(400).json({ error: "Cargá el precio de los materiales antes de presentar el presupuesto." });
       }
 
       await oca.update({ budget_status: "presentado" });
