@@ -39,6 +39,34 @@ describe("computeOcaNet", () => {
   });
 });
 
+describe("OCA con materiales (FLOWS.md §99)", () => {
+  const withMaterials = (over = {}) => manHours({ materialItems: [{ id: 1 }], materials_cost: "50000.00", materials_margin_type: "percent", materials_margin_value: "10.00", ...over });
+
+  it("suma el total de materiales con margen al importe de las horas", () => {
+    // 8 hs x 10000 = 80000 + (50000 + 10%) = 55000
+    expect(computeOcaNet(withMaterials())).toEqual({ net: 135000, priced: true });
+    expect(computeOcaNet(withMaterials({ materials_margin_type: "amount", materials_margin_value: "7500" })).net).toBe(137500);
+  });
+
+  it("con materiales y sin precio de materiales no tiene precio, y el motivo lo dice", () => {
+    expect(computeOcaNet(withMaterials({ materials_cost: null }))).toEqual({ net: 0, priced: false });
+    expect(billingProblems(withMaterials({ materials_cost: null })).join()).toMatch(/precio de los materiales/);
+  });
+
+  it("un precio guardado sin materiales cargados no suma", () => {
+    expect(computeOcaNet(manHours({ materialItems: [], materials_cost: "50000.00", materials_margin_type: "percent", materials_margin_value: "10" })).net).toBe(80000);
+  });
+
+  it("la grúa no suma materiales", () => {
+    const oca = { type: "crane_hours", materialItems: [{ id: 1 }], materials_cost: "99999", lines: [line({ vehicle_id: 1, regular_hours: 2, hourly_rate: "1000" })] };
+    expect(computeOcaNet(oca)).toEqual({ net: 2000, priced: true });
+  });
+
+  it("completo y aprobado se puede facturar", () => {
+    expect(billingProblems(withMaterials())).toEqual([]);
+  });
+});
+
 describe("summarizeHours", () => {
   it("suma las horas por tipo y el total", () => {
     expect(summarizeHours(manHours({ lines: [line({ overtime_50_hours: 1.5 }), line({ overtime_100_hours: 2 })] }))).toEqual({ regular: 16, ot50: 1.5, ot100: 2, total: 19.5 });

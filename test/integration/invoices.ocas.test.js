@@ -9,7 +9,7 @@ jest.mock("../../helpers/r2Storage", () => ({
 const db = require("../../models");
 const { todayInArgentina } = require("../../helpers/argentinaDate");
 const { createActor, as } = require("../helpers/auth");
-const { createClient, createBudget, createBudgetItemType } = require("../factories/budget");
+const { createClient, createBudget, createBudgetItemType, createMaterialUnit } = require("../factories/budget");
 
 const TODAY = todayInArgentina();
 const PERMS = ["invoices_read", "invoices_write", "invoices_update", "invoices_delete", "invoices_correct"];
@@ -173,6 +173,54 @@ describe("factura con una OCA", () => {
     const d = (await as(ctx.actor).get(`/invoices/billables/${budget.id}`)).body.data;
     expect(d.billing.billed.ARS).toEqual({ materials: 0, labor: 0 });
     expect(d.invoices).toEqual([]);
+  });
+});
+
+describe("OCA con materiales (FLOWS.md §99)", () => {
+  // La misma OCA de createOca (190.000 de horas) con un material y su precio general: 100.000 + 20% = 120.000.
+  async function createOcaWithMaterials(ctx, overrides = {}) {
+    const oca = await createOca(ctx, overrides);
+    const unit = await createMaterialUnit();
+    await db.OcaMaterialItem.create({ oca_id: oca.id, description: "Caño", quantity: 4, material_unit_id: unit.id });
+    return oca;
+  }
+
+  it("el importe de la factura suma el total de materiales con margen", async () => {
+    const ctx = await setup();
+    const oca = await createOcaWithMaterials(ctx, { materials_cost: 100000, materials_margin_type: "percent", materials_margin_value: 20 });
+    const list = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}`);
+    expect(list.body.data[0]).toMatchObject({ id: oca.id, billable: true, materials_total: 120000, net_amount: 310000 });
+    const res = await post(ctx.actor, { lines: [{ oca_id: oca.id, net_amount: 1 }] });
+    expect(res.status).toBe(201);
+    expect(res.body.data.lines[0].net_amount).toBe(310000);
+    expect(res.body.data).toMatchObject({ net_amount: 310000, iva_amount: 65100, total_amount: 375100 });
+  });
+
+  it("margen en monto: se suma tal cual", async () => {
+    const ctx = await setup();
+    const oca = await createOcaWithMaterials(ctx, { materials_cost: 100000, materials_margin_type: "amount", materials_margin_value: 5000 });
+    const res = await post(ctx.actor, { lines: [{ oca_id: oca.id }] });
+    expect(res.status).toBe(201);
+    expect(res.body.data.lines[0].net_amount).toBe(295000);
+  });
+
+  it("con materiales y sin precio de materiales no se puede facturar: el listado lo dice y la factura se rechaza", async () => {
+    const ctx = await setup();
+    const oca = await createOcaWithMaterials(ctx);
+    const list = await as(ctx.actor).get(`/invoices/billable-ocas?client_id=${ctx.client.id}`);
+    expect(list.body.data[0]).toMatchObject({ billable: false });
+    expect(list.body.data[0].problems.join()).toMatch(/precio de los materiales/);
+    const res = await post(ctx.actor, { lines: [{ oca_id: oca.id }] });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/precio de los materiales/);
+  });
+
+  it("una OCA sin materiales factura solo las horas, aunque tenga un precio guardado", async () => {
+    const ctx = await setup();
+    const oca = await createOca(ctx, { materials_cost: 100000, materials_margin_type: "percent", materials_margin_value: 20 });
+    const res = await post(ctx.actor, { lines: [{ oca_id: oca.id }] });
+    expect(res.status).toBe(201);
+    expect(res.body.data.lines[0].net_amount).toBe(190000);
   });
 });
 

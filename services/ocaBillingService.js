@@ -3,11 +3,13 @@
 // porcentajes, y no toca ningún saldo de presupuesto. Una OCA se factura una sola vez: mientras tenga una factura vigente (no anulada) no se factura de nuevo.
 //
 // El importe se calcula acá con la MISMA regla que el presupuesto de la pantalla de OCAs (conmomet-app/src/app/dashboard/ocas/page.tsx#budgetCost):
-// - horas hombre: (horas simples + 1,5 x horas al 50% + 2 x horas al 100%) x valor hora de la OCA
+// - horas hombre: (horas simples + 1,5 x horas al 50% + 2 x horas al 100%) x valor hora de la OCA, MÁS el total de los materiales con su margen si la OCA los tiene
+//   (helpers/ocaMaterialsTotal.js, FLOWS.md §99: el presupuesto presentado y la factura tienen que decir lo mismo)
 // - grúa: horas totales de cada vehículo x el valor hora de ese vehículo
 // El cliente NUNCA manda el importe: sale siempre de estos datos. Siempre en pesos (las OCAs no tienen moneda).
 const { Op } = require("sequelize");
 const db = require("../models");
+const { computeOcaMaterialsTotal } = require("../helpers/ocaMaterialsTotal");
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const num = (v) => Number(v) || 0;
@@ -26,8 +28,8 @@ function summarizeHours(oca) {
 
 /**
  * Importe neto (sin IVA) de una OCA y si ya tiene precio cargado. Pura.
- * @param {object} oca OCA con `type`, `hourly_rate` y `lines` (OcaLine: horas, vehicle_id, hourly_rate)
- * @returns {{ net: number, priced: boolean }}
+ * @param {object} oca OCA con `type`, `hourly_rate`, `lines` (OcaLine: horas, vehicle_id, hourly_rate) y, si es de horas hombre, `materialItems` + los `materials_*`
+ * @returns {{ net: number, priced: boolean }} `priced` es false si falta el valor hora o, con materiales cargados, el precio de los materiales.
  */
 function computeOcaNet(oca) {
   const lines = oca.lines || [];
@@ -35,7 +37,9 @@ function computeOcaNet(oca) {
     const rate = num(oca.hourly_rate);
     if (!(rate > 0)) return { net: 0, priced: false };
     const h = summarizeHours(oca);
-    return { net: round2(h.regular * rate + h.ot50 * rate * 1.5 + h.ot100 * rate * 2), priced: true };
+    const materials = computeOcaMaterialsTotal(oca);
+    if (materials.hasMaterials && !materials.priced) return { net: 0, priced: false };
+    return { net: round2(h.regular * rate + h.ot50 * rate * 1.5 + h.ot100 * rate * 2 + materials.total), priced: true };
   }
   // Grúa: solo cuentan las líneas con vehículo, y cada una necesita el valor hora de su vehículo.
   const crane = lines.filter((l) => l.vehicle_id);
@@ -52,8 +56,13 @@ function billingProblems(oca) {
   if (oca.status !== "aprobado") problems.push("La OCA todavía no está aprobada.");
   if (oca.requires_budget && oca.budget_status !== "aprobado") problems.push("El presupuesto de la OCA todavía no está aprobado.");
   const { net, priced } = computeOcaNet(oca);
-  if (!priced) problems.push("La OCA no tiene el valor hora cargado.");
-  else if (!(net > 0)) problems.push("La OCA no tiene horas para facturar.");
+  if (!priced) {
+    // Con el valor hora cargado, lo que falta es el precio de los materiales (solo horas hombre con materiales cargados).
+    const missingMaterialsPrice = oca.type === "man_hours" && num(oca.hourly_rate) > 0;
+    problems.push(missingMaterialsPrice ? "La OCA no tiene el precio de los materiales cargado." : "La OCA no tiene el valor hora cargado.");
+  } else if (!(net > 0)) {
+    problems.push("La OCA no tiene horas para facturar.");
+  }
   return problems;
 }
 
@@ -75,6 +84,7 @@ async function liveInvoicesByOca(ocaIds, { excludeInvoiceId = null, transaction 
 
 const ocaInclude = [
   { model: db.OcaLine, as: "lines" },
+  { model: db.OcaMaterialItem, as: "materialItems", attributes: ["id"] },
   { model: db.Client, as: "client", attributes: ["id", "razonSocial"] },
   { model: db.Project, as: "project", attributes: ["id", "code", "name"] },
 ];
@@ -86,12 +96,13 @@ async function listBillableOcas(clientId) {
   return ocas.map((oca) => {
     const plain = oca.toJSON();
     const { net } = computeOcaNet(plain);
+    const materials = computeOcaMaterialsTotal(plain);
     const invoice = invoices.get(oca.id) || null;
     const problems = billingProblems(plain);
     return {
       id: oca.id, number: oca.number, type: oca.type, date: oca.date, client_id: oca.client_id, project: plain.project || null,
       requires_budget: oca.requires_budget, budget_status: oca.budget_status, hourly_rate: oca.hourly_rate === null ? null : Number(oca.hourly_rate),
-      hours: summarizeHours(plain), net_amount: net, problems, invoice, billable: problems.length === 0 && !invoice,
+      hours: summarizeHours(plain), materials_total: materials.total, net_amount: net, problems, invoice, billable: problems.length === 0 && !invoice,
     };
   });
 }
@@ -108,10 +119,15 @@ async function resolveOcaLines({ lines, currency, excludeInvoiceId = null, trans
   if (new Set(ids).size !== ids.length) throw fail("Una OCA está repetida en la factura.");
 
   const sorted = [...ids].sort((a, b) => a - b);
-  // Las filas se bloquean solas (sin joins) y las horas se piden aparte.
+  // Las filas se bloquean solas (sin joins) y las horas y los materiales se piden aparte.
   const rows = await db.Oca.findAll({ where: { id: { [Op.in]: sorted } }, order: [["id", "ASC"]], transaction, lock: transaction.LOCK.UPDATE });
   const ocaLines = await db.OcaLine.findAll({ where: { oca_id: { [Op.in]: sorted } }, transaction });
-  const byId = new Map(rows.map((o) => [o.id, { ...o.toJSON(), lines: ocaLines.filter((l) => l.oca_id === o.id).map((l) => l.toJSON()) }]));
+  const materialItems = await db.OcaMaterialItem.findAll({ where: { oca_id: { [Op.in]: sorted } }, attributes: ["id", "oca_id"], transaction });
+  const byId = new Map(rows.map((o) => [o.id, {
+    ...o.toJSON(),
+    lines: ocaLines.filter((l) => l.oca_id === o.id).map((l) => l.toJSON()),
+    materialItems: materialItems.filter((m) => m.oca_id === o.id).map((m) => m.toJSON()),
+  }]));
   const billed = await liveInvoicesByOca(sorted, { excludeInvoiceId, transaction });
 
   const out = lines.map((line) => {

@@ -125,7 +125,7 @@ describe("PUT /ocas/:id/materials-price", () => {
     const ctx = await setup();
     const actor = await createActor({ permissions: PRICES });
     const admin = await createActor({ role: "admin" });
-    const oca = await createOca(ctx, { requires_budget: false });
+    const oca = await createOca(ctx, { requires_budget: false, materials: 0 });
     const inv = await as(admin).post("/invoices").send({
       voucher_type: "A", pos_number: 1, number: 9100 + counter, issue_date: todayInArgentina(), currency: "ARS", iva_rate: 21, lines: [{ oca_id: oca.id }],
     });
