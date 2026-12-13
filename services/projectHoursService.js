@@ -1,9 +1,11 @@
 const { Op, fn, col } = require("sequelize");
 const db = require("../models");
 
-// Horas de empleados (TimeEntry aprobadas) por proyecto Y por rubro (budget_item_type_id null =
-// "Generales") — devuelve Map<project_id, Map<budget_item_type_id|null, horas>>.
-async function sumTimeEntryHoursByType(projectIds) {
+// Horas de empleados (TimeEntry aprobadas) por proyecto Y por rubro (budget_item_type_id null = "Generales") con su desglose — devuelve
+// Map<project_id, Map<budget_item_type_id|null, { hours, simple, ot50, ot100 }>>.
+// `regular_hours` es el TOTAL trabajado y las horas al 50% / 100% son un SUBCONJUNTO con recargo (FLOWS.md §100), así que `simple` = total − recargos y
+// `hours` (lo que consume el proyecto) = simples + 1,5 x las del 50% + 2 x las del 100% (= total + 0,5 x ot50 + 1 x ot100). `simple`, `ot50` y `ot100` son horas reales, sin ponderar.
+async function sumTimeEntryDetailByType(projectIds) {
   if (projectIds.length === 0) return new Map();
   const rows = await db.TimeEntry.findAll({
     where: { project_id: { [Op.in]: projectIds }, status: "approved" },
@@ -24,9 +26,22 @@ async function sumTimeEntryHoursByType(projectIds) {
     const ot100 = parseFloat(row.getDataValue("total_100") || 0);
     const hours = reg + ot50 * 0.5 + ot100 * 1.0;
     if (!map.has(row.project_id)) map.set(row.project_id, new Map());
-    map.get(row.project_id).set(row.budget_item_type_id, hours);
+    map.get(row.project_id).set(row.budget_item_type_id, { hours, simple: Math.max(0, reg - ot50 - ot100), ot50, ot100 });
   }
   return map;
+}
+
+// Lo mismo pero solo las horas que consume el proyecto — Map<project_id, Map<budget_item_type_id|null, horas>>.
+function hoursOnly(detailMap) {
+  const map = new Map();
+  for (const [projectId, typeMap] of detailMap) {
+    map.set(projectId, new Map([...typeMap].map(([typeId, d]) => [typeId, d.hours])));
+  }
+  return map;
+}
+
+async function sumTimeEntryHoursByType(projectIds) {
+  return hoursOnly(await sumTimeEntryDetailByType(projectIds));
 }
 
 // Horas manuales activas (ProjectManualHour, FLOWS.md §56) — mismo formato que
@@ -93,13 +108,14 @@ function sumCountedHours(typeMap, excludedTypeIds) {
 async function buildHourBuckets(projectIds) {
   if (projectIds.length === 0) return new Map();
 
-  const [budgetRows, employeeByType, manualByType] = await Promise.all([
+  const [budgetRows, employeeDetail, manualByType] = await Promise.all([
     db.ProjectHourBudget.findAll({
       where: { project_id: { [Op.in]: projectIds } },
     }),
-    sumTimeEntryHoursByType(projectIds),
+    sumTimeEntryDetailByType(projectIds),
     sumManualHoursByType(projectIds),
   ]);
+  const employeeByType = hoursOnly(employeeDetail);
 
   const typeIds = new Set();
   budgetRows.forEach((r) => { if (r.budget_item_type_id) typeIds.add(r.budget_item_type_id); });
@@ -133,12 +149,16 @@ async function buildHourBuckets(projectIds) {
       budgeted_hours: parseFloat(row.budgeted_hours || 0),
       consumed_hours: 0,
       consumed_hours_manual: 0,
+      consumed_hours_simple: 0,
+      consumed_hours_ot50: 0,
+      consumed_hours_ot100: 0,
     });
   });
 
   // `consumed_hours` es el total (empleados + manuales); `consumed_hours_manual` es la parte manual,
   // para mostrar el desglose. Un rubro con horas pero sin bolsa aparece con budgeted_hours: 0.
-  const addConsumed = (byType, isManual) => {
+  // Las de empleados traen además su desglose en horas reales (simples / al 50% / al 100%) para la barra del resumen; las manuales cuentan como simples y se ven aparte.
+  const addConsumed = (byType, isManual, detail = null) => {
     for (const [projectId, typeMap] of byType) {
       const buckets = result.get(projectId);
       if (!buckets) continue;
@@ -152,15 +172,24 @@ async function buildHourBuckets(projectIds) {
             budgeted_hours: 0,
             consumed_hours: 0,
             consumed_hours_manual: 0,
+            consumed_hours_simple: 0,
+            consumed_hours_ot50: 0,
+            consumed_hours_ot100: 0,
           });
         }
         const bucket = buckets.get(key);
         bucket.consumed_hours += hours;
         if (isManual) bucket.consumed_hours_manual += hours;
+        const d = detail && detail.get(projectId) && detail.get(projectId).get(typeId);
+        if (d) {
+          bucket.consumed_hours_simple += d.simple;
+          bucket.consumed_hours_ot50 += d.ot50;
+          bucket.consumed_hours_ot100 += d.ot100;
+        }
       }
     }
   };
-  addConsumed(employeeByType, false);
+  addConsumed(employeeByType, false, employeeDetail);
   addConsumed(manualByType, true);
 
   const finalResult = new Map();
