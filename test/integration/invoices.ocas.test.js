@@ -24,13 +24,13 @@ async function setup() {
   return { actor, admin, client, project };
 }
 
-// OCA de horas hombre aprobada, 16 hs simples + 2 al 50% a $10.000 la hora => 190.000 neto.
+// OCA de horas hombre aprobada: 18 hs trabajadas de las cuales 2 al 50% (= 16 simples + 2) a $10.000 la hora => 190.000 neto.
 async function createOca(ctx, overrides = {}, lineOverrides = {}) {
   const oca = await db.Oca.create({
     number: `OCA-TEST-${++counter}`, type: "man_hours", date: "2026-11-10", client_id: ctx.client.id, project_id: ctx.project.id,
     status: "aprobado", hourly_rate: 10000, ...overrides,
   });
-  await db.OcaLine.create({ oca_id: oca.id, project_id: ctx.project.id, date: "2026-11-10", regular_hours: 16, overtime_50_hours: 2, type: oca.type, ...lineOverrides });
+  await db.OcaLine.create({ oca_id: oca.id, project_id: ctx.project.id, date: "2026-11-10", regular_hours: 18, overtime_50_hours: 2, type: oca.type, ...lineOverrides });
   return oca;
 }
 
@@ -145,7 +145,7 @@ describe("factura con una OCA", () => {
     const v1 = await db.Vehicle.create({ plate: "AA111AA", type: "crane", brand: "Liebherr", model: "LTM" });
     const v2 = await db.Vehicle.create({ plate: "BB222BB", type: "crane", brand: "Grove", model: "GMK" });
     const oca = await db.Oca.create({ number: `OCA-GRUA-${++counter}`, type: "crane_hours", date: "2026-11-10", client_id: ctx.client.id, project_id: ctx.project.id, status: "aprobado" });
-    await db.OcaLine.create({ oca_id: oca.id, project_id: ctx.project.id, vehicle_id: v1.id, date: "2026-11-10", regular_hours: 6, overtime_50_hours: 2, type: "crane_hours", hourly_rate: 50000 });
+    await db.OcaLine.create({ oca_id: oca.id, project_id: ctx.project.id, vehicle_id: v1.id, date: "2026-11-10", regular_hours: 8, overtime_50_hours: 2, type: "crane_hours", hourly_rate: 50000 });
     await db.OcaLine.create({ oca_id: oca.id, project_id: ctx.project.id, vehicle_id: v2.id, date: "2026-11-10", regular_hours: 4, type: "crane_hours", hourly_rate: 80000 });
     const res = await post(ctx.actor, { lines: [{ oca_id: oca.id }] });
     expect(res.status).toBe(201);

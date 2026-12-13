@@ -231,7 +231,8 @@ module.exports = {
         const reg = parseFloat(entry.regular_hours || 0);
         const ot50 = parseFloat(entry.overtime_50_hours || 0);
         const ot100 = parseFloat(entry.overtime_100_hours || 0);
-        consumedCostLabor += rate * (reg + ot50 * 1.5 + ot100 * 2);
+        // regular_hours es el total trabajado y las horas al 50% / 100% un subconjunto con recargo (FLOWS.md §100): costo = total + 0,5 x las del 50% + 1 x las del 100%.
+        consumedCostLabor += rate * (reg + ot50 * 0.5 + ot100 * 1.0);
       }
       pData.consumed_cost_labor = consumedCostLabor;
 

@@ -3,9 +3,9 @@
 // porcentajes, y no toca ningún saldo de presupuesto. Una OCA se factura una sola vez: mientras tenga una factura vigente (no anulada) no se factura de nuevo.
 //
 // El importe se calcula acá con la MISMA regla que el presupuesto de la pantalla de OCAs (conmomet-app/src/app/dashboard/ocas/page.tsx#budgetCost):
-// - horas hombre: (horas simples + 1,5 x horas al 50% + 2 x horas al 100%) x valor hora de la OCA, MÁS el total de los materiales con su margen si la OCA los tiene
+// - horas hombre: (horas simples + 1,5 x horas al 50% + 2 x horas al 100%) x valor hora de la OCA (las horas con recargo están DENTRO de las trabajadas: simples = total − recargos), MÁS el total de los materiales con su margen si la OCA los tiene
 //   (helpers/ocaMaterialsTotal.js, FLOWS.md §99: el presupuesto presentado y la factura tienen que decir lo mismo)
-// - grúa: horas totales de cada vehículo x el valor hora de ese vehículo
+// - grúa: horas trabajadas de cada vehículo x el valor hora de ese vehículo
 // El cliente NUNCA manda el importe: sale siempre de estos datos. Siempre en pesos (las OCAs no tienen moneda).
 const { Op } = require("sequelize");
 const db = require("../models");
@@ -17,13 +17,18 @@ const fail = (message, status = 400) => Object.assign(new Error(message), { stat
 
 const TYPE_LABELS = { man_hours: "Hora hombre", crane_hours: "Servicio de grúa" };
 
-/** Horas de una OCA por tipo (para mostrarlas y para el cálculo). Las de grúa se cuentan por vehículo. */
+/**
+ * Horas de una OCA por tipo (para mostrarlas y para el cálculo). Las de grúa se cuentan por vehículo.
+ * `regular_hours` de cada línea es el TOTAL trabajado y las horas al 50% / 100% son un SUBCONJUNTO de ese total que lleva recargo (FLOWS.md §100): 11 hs con 2 al 50% son
+ * 9 simples + 2 al 50%. Por eso `regular` son las horas SIMPLES (total − recargos, línea por línea) y `total` las horas realmente trabajadas, sin sumar los recargos otra vez.
+ */
 function summarizeHours(oca) {
   const lines = oca.lines || [];
-  const regular = round2(lines.reduce((acc, l) => acc + num(l.regular_hours), 0));
+  const regular = round2(lines.reduce((acc, l) => acc + Math.max(0, num(l.regular_hours) - num(l.overtime_50_hours) - num(l.overtime_100_hours)), 0));
   const ot50 = round2(lines.reduce((acc, l) => acc + num(l.overtime_50_hours), 0));
   const ot100 = round2(lines.reduce((acc, l) => acc + num(l.overtime_100_hours), 0));
-  return { regular, ot50, ot100, total: round2(regular + ot50 + ot100) };
+  const total = round2(lines.reduce((acc, l) => acc + num(l.regular_hours), 0));
+  return { regular, ot50, ot100, total };
 }
 
 /**
@@ -44,7 +49,8 @@ function computeOcaNet(oca) {
   // Grúa: solo cuentan las líneas con vehículo, y cada una necesita el valor hora de su vehículo.
   const crane = lines.filter((l) => l.vehicle_id);
   if (crane.length === 0 || crane.some((l) => !(num(l.hourly_rate) > 0))) return { net: 0, priced: false };
-  return { net: round2(crane.reduce((acc, l) => acc + (num(l.regular_hours) + num(l.overtime_50_hours) + num(l.overtime_100_hours)) * num(l.hourly_rate), 0)), priced: true };
+  // La grúa no tiene recargos: son las horas trabajadas de cada línea (regular_hours ya es el total, los recargos están adentro) por el valor hora de su vehículo.
+  return { net: round2(crane.reduce((acc, l) => acc + num(l.regular_hours) * num(l.hourly_rate), 0)), priced: true };
 }
 
 /**
