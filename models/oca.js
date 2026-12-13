@@ -115,6 +115,21 @@ module.exports = () => {
         allowNull: true,
         references: { model: "Users", key: "id" },
       },
+      materials_cost: {
+        type: DataTypes.DECIMAL(12, 2),
+        allowNull: true,
+        comment: "Precio general de los materiales de la OCA (horas hombre), cargado a mano. No es por ítem: OcaMaterialItem sigue sin precio.",
+      },
+      materials_margin_type: {
+        type: DataTypes.ENUM("percent", "amount"),
+        allowNull: true,
+        comment: "Cómo se cargó el margen de los materiales: porcentaje sobre el precio o monto directo.",
+      },
+      materials_margin_value: {
+        type: DataTypes.DECIMAL(12, 2),
+        allowNull: true,
+        comment: "El % o el monto del margen de los materiales, según materials_margin_type.",
+      },
       budget_approved_by_supervisor_id: {
         type: DataTypes.INTEGER,
         allowNull: true,

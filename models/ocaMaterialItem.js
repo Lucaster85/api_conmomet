@@ -45,9 +45,10 @@ module.exports = () => {
     timestamps: true,
     paranoid: true,
     underscored: true,
-    // Sin precio a propósito: es un registro tipo remito (material + cantidad) para OCAs de
+    // Sin precio por ítem a propósito: es un registro tipo remito (material + cantidad) para OCAs de
     // horas hombre, se imprime como sección aparte al final de "Imprimir Remito" — no es el
-    // BudgetMaterialItem con costo/margen de los Presupuestos.
+    // BudgetMaterialItem con costo/margen de los Presupuestos. El precio de los materiales es
+    // uno general y vive en la OCA (Oca.materials_cost + margen, helpers/ocaMaterialsTotal.js).
   });
   return OcaMaterialItem;
 };

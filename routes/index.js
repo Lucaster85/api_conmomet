@@ -80,6 +80,7 @@ const clientSupervisorController = require("../controllers/clientSupervisorContr
 const vehicleController = require("../controllers/vehicleController");
 const ocaController = require("../controllers/ocaController");
 const blockIfOcaBilled = require("../middlewares/ocaBilled");
+const ocaMaterialsPriceMask = require("../middlewares/ocaMaterialsPriceMask");
 const employeeInvitationController = require("../controllers/employeeInvitationController");
 const toolTypeController = require("../controllers/toolTypeController");
 const toolController = require("../controllers/toolController");
@@ -765,6 +766,8 @@ router.put("/asset-assignments/:id/return", verifyToken, authPermission, assetAs
 router.delete("/asset-assignments/:id", verifyToken, authPermission, assetAssignmentController.destroy);
 
 /* REMITOS / OCAs */
+// Saca el precio de los materiales de las respuestas de /ocas a quien no tiene budget_prices_read (FLOWS.md §99).
+router.use("/ocas", ocaMaterialsPriceMask);
 router.get("/ocas", verifyToken, authPermission, ocaController.getAll);
 router.get("/ocas/pending-entries", verifyToken, authPermission, ocaController.getPendingEntries);
 router.get("/ocas/client-rate/:clientId", verifyToken, authPermission, ocaController.getClientRate);
@@ -784,6 +787,7 @@ router.delete("/ocas/:id/lines/:lineId", verifyToken, authPermission, blockIfOca
 router.post("/ocas/:id/materials", verifyToken, authPermission, ocaController.addMaterialItem);
 router.delete("/ocas/:id/materials/:itemId", verifyToken, authPermission, ocaController.removeMaterialItem);
 router.put("/ocas/:id/hourly-rate", verifyToken, authPermission, blockIfOcaBilled, ocaController.setHourlyRate);
+router.put("/ocas/:id/materials-price", verifyToken, authPermission, blockIfOcaBilled, ocaController.setMaterialsPrice);
 router.put("/ocas/:id/requires-budget", verifyToken, authPermission, ocaController.setRequiresBudget);
 router.put("/ocas/:id/budget/present", verifyToken, authPermission, ocaController.presentBudget);
 router.put("/ocas/:id/budget/approve", verifyToken, authPermission, ocaController.approveBudget);

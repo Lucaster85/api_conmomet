@@ -33,6 +33,12 @@ module.exports = () => {
       allowNull: false,
       defaultValue: true,
     },
+    counts_in_project_total: {
+      type: DataTypes.BOOLEAN,
+      allowNull: false,
+      defaultValue: true,
+      comment: "false = las horas de este rubro (presupuestadas y consumidas) tienen su propia barra pero NO suman al total de horas del proyecto (ej: horas de grúa).",
+    },
   }, {
     sequelize,
     modelName: "BudgetItemType",
