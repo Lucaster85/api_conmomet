@@ -5,7 +5,7 @@ const { userHasPermission } = require("../helpers");
 const { recordAudit } = require("../services/auditLogService");
 const { diffLines, isEmptyDiff } = require("../helpers/budgetAuditDiff");
 const { describeMaterialLine } = require("../helpers/budgetAuditDescribe");
-const { sumConsumedHoursByType, buildHourBuckets } = require("../services/projectHoursService");
+const { sumConsumedHoursByType, buildHourBuckets, getExcludedItemTypeIds, sumCountedHours } = require("../services/projectHoursService");
 const { generateAdditionalCode, buildRubroHoursBreakdown, replaceProjectHourBudgets } = require("../services/projectFactory");
 const { generateBudgetNumber, duplicateBudget } = require("../services/budgetFactory");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
@@ -145,8 +145,6 @@ async function lastAssignmentsByProjectId(projectIds) {
   return result;
 }
 
-const sumHours = (typeMap) => (typeMap ? Array.from(typeMap.values()).reduce((sum, h) => sum + h, 0) : 0);
-
 async function loadDetail(id, user, transaction) {
   const project = await db.Project.findOne({ where: { id, is_additional: true }, include: projectInclude, transaction });
   if (!project) return null;
@@ -208,6 +206,7 @@ module.exports = {
       const projects = await db.Project.findAll({ where, include: projectInclude, order: [["created_at", "DESC"]] });
       // Una sola query de horas para todo el listado (sin N+1).
       const hoursMap = await sumConsumedHoursByType(projects.map((p) => p.id));
+      const excludedTypeIds = await getExcludedItemTypeIds(); // los rubros que no suman al total de horas (FLOWS.md §101) tampoco entran acá
       const lastAssignments = await lastAssignmentsByProjectId(projects.map((p) => p.id));
 
       let data = projects.map((project) => {
@@ -216,7 +215,7 @@ module.exports = {
         delete row.budgets;
         row.current_budget = budgetSummary(pickCurrentBudget(budgets));
         row.stage = additionalStage(row.status, row.current_budget?.status);
-        row.consumed_hours_own = sumHours(hoursMap.get(project.id));
+        row.consumed_hours_own = sumCountedHours(hoursMap.get(project.id), excludedTypeIds);
         row.last_assignment = lastAssignments.get(project.id) || null;
         return row;
       });

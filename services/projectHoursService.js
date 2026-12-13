@@ -71,6 +71,23 @@ async function sumConsumedHoursByType(projectIds) {
   return mergeHourMaps(fromEntries, fromManual);
 }
 
+// Ids de los rubros que NO suman al total de horas del proyecto (BudgetItemType.counts_in_project_total = false, FLOWS.md §101). "Generales" (sin rubro) siempre suma.
+async function getExcludedItemTypeIds() {
+  const rows = await db.BudgetItemType.findAll({ where: { counts_in_project_total: false }, attributes: ["id"], paranoid: false });
+  return new Set(rows.map((r) => r.id));
+}
+
+// Total de horas de un Map<typeId|null, horas> sin los rubros que no suman al total del proyecto.
+function sumCountedHours(typeMap, excludedTypeIds) {
+  if (!typeMap) return 0;
+  let total = 0;
+  for (const [typeId, hours] of typeMap) {
+    if (typeId !== null && excludedTypeIds.has(typeId)) continue;
+    total += hours;
+  }
+  return total;
+}
+
 // Arma, para cada proyecto, la lista de bolsas de horas por rubro (incluida "Generales") con
 // presupuestado + consumido, más los totales — reemplaza al único Project.budgeted_hours.
 async function buildHourBuckets(projectIds) {
@@ -93,9 +110,12 @@ async function buildHourBuckets(projectIds) {
   });
 
   const itemTypes = typeIds.size > 0
-    ? await db.BudgetItemType.findAll({ where: { id: { [Op.in]: [...typeIds] } }, attributes: ["id", "name"], paranoid: false })
+    ? await db.BudgetItemType.findAll({ where: { id: { [Op.in]: [...typeIds] } }, attributes: ["id", "name", "counts_in_project_total"], paranoid: false })
     : [];
   const nameById = new Map(itemTypes.map((it) => [it.id, it.name]));
+  // Un rubro que no suma al total (ej: horas de grúa) conserva su bolsa y su barra, pero queda fuera de los totales (`counts_in_total: false`).
+  const countsById = new Map(itemTypes.map((it) => [it.id, it.counts_in_project_total !== false]));
+  const countsInTotal = (typeId) => (typeId ? countsById.get(typeId) !== false : true);
 
   const keyFor = (typeId) => (typeId === null || typeId === undefined ? "general" : String(typeId));
 
@@ -109,6 +129,7 @@ async function buildHourBuckets(projectIds) {
     buckets.set(keyFor(row.budget_item_type_id), {
       budget_item_type_id: row.budget_item_type_id,
       item_type_name: row.budget_item_type_id ? (nameById.get(row.budget_item_type_id) || "—") : "Generales",
+      counts_in_total: countsInTotal(row.budget_item_type_id),
       budgeted_hours: parseFloat(row.budgeted_hours || 0),
       consumed_hours: 0,
       consumed_hours_manual: 0,
@@ -127,6 +148,7 @@ async function buildHourBuckets(projectIds) {
           buckets.set(key, {
             budget_item_type_id: typeId,
             item_type_name: typeId ? (nameById.get(typeId) || "—") : "Generales",
+            counts_in_total: countsInTotal(typeId),
             budgeted_hours: 0,
             consumed_hours: 0,
             consumed_hours_manual: 0,
@@ -148,12 +170,14 @@ async function buildHourBuckets(projectIds) {
       if (b.budget_item_type_id === null) return -1;
       return a.item_type_name.localeCompare(b.item_type_name);
     });
-    const budgeted_hours_total = list.reduce((sum, b) => sum + b.budgeted_hours, 0);
-    const consumed_hours_total = list.reduce((sum, b) => sum + b.consumed_hours, 0);
-    const consumed_hours_manual_total = list.reduce((sum, b) => sum + b.consumed_hours_manual, 0);
+    // Los totales dejan afuera los rubros que no suman al total del proyecto (lo presupuestado y lo consumido de esos rubros solo se ven en su barra).
+    const counted = list.filter((b) => b.counts_in_total);
+    const budgeted_hours_total = counted.reduce((sum, b) => sum + b.budgeted_hours, 0);
+    const consumed_hours_total = counted.reduce((sum, b) => sum + b.consumed_hours, 0);
+    const consumed_hours_manual_total = counted.reduce((sum, b) => sum + b.consumed_hours_manual, 0);
     finalResult.set(projectId, { hour_buckets: list, budgeted_hours_total, consumed_hours_total, consumed_hours_manual_total });
   }
   return finalResult;
 }
 
-module.exports = { sumConsumedHoursByType, sumTimeEntryHoursByType, sumManualHoursByType, buildHourBuckets };
+module.exports = { sumConsumedHoursByType, sumTimeEntryHoursByType, sumManualHoursByType, buildHourBuckets, getExcludedItemTypeIds, sumCountedHours };
