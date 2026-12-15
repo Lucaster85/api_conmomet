@@ -4,13 +4,38 @@ const { Op } = require("sequelize");
 const { uploadToR2, deleteFromR2 } = require("../helpers");
 
 const { getVacationBalance } = require("../services/vacationBalanceService");
+const { findLockedDate } = require("../services/attendancePeriodGuard");
+
+// Las faltas (justificadas o no) se cargan en Presentismo. "other" es la Licencia especial
+// (matrimonio, nacimiento, fallecimiento, examen), que es paga: genera una falta justificada.
+const LEAVE_TYPES = ["vacation", "medical_leave", "other"];
+
+const eachDate = (start, end) => {
+  const dates = [];
+  const current = new Date(`${start}T12:00:00Z`);
+  let date = start;
+  while (date <= end) {
+    dates.push(date);
+    current.setUTCDate(current.getUTCDate() + 1);
+    date = current.toISOString().split("T")[0];
+  }
+  return dates;
+};
+
+// Devuelve el mensaje de error si algún día de la solicitud cae en una quincena cerrada o pagada.
+async function lockedPeriodError(leaveRequest, transaction) {
+  const employee = await db.Employee.findByPk(leaveRequest.employee_id, { paranoid: false, transaction });
+  const locked = await findLockedDate(employee, eachDate(leaveRequest.start_date, leaveRequest.end_date), { transaction });
+  if (!locked) return null;
+  const [year, month, day] = locked.split("-");
+  return `El ${day}/${month}/${year} cae en una quincena que ya está cerrada o pagada.`;
+}
 
 const mapLeaveTypeToAttendanceStatus = (leaveType) => {
   switch (leaveType) {
     case 'vacation': return 'vacation';
     case 'medical_leave': return 'medical_leave';
-    case 'justified': return 'justified';
-    default: return 'absent';
+    default: return 'justified';
   }
 };
 
@@ -70,6 +95,10 @@ module.exports = {
         return res.status(400).json({ error: "Faltan campos obligatorios" });
       }
 
+      if (!LEAVE_TYPES.includes(leave_type)) {
+        return res.status(400).json({ error: "Tipo de licencia inválido. Las faltas se cargan en Presentismo." });
+      }
+
       const start = new Date(start_date);
       const end = new Date(end_date);
       if (end < start) {
@@ -125,6 +154,12 @@ module.exports = {
         return res.status(400).json({ error: `No se puede aprobar una solicitud en estado: ${leaveRequest.status}` });
       }
 
+      const lockedError = await lockedPeriodError(leaveRequest, t);
+      if (lockedError) {
+        await t.rollback();
+        return res.status(400).json({ error: lockedError });
+      }
+
       await leaveRequest.update({
         status: 'approved',
         approved_by: req.user ? req.user.id : null,
@@ -132,40 +167,31 @@ module.exports = {
       }, { transaction: t });
 
       // Generate Attendance records
-      const start = new Date(leaveRequest.start_date);
-      // Create a local date without timezone issues
-      const currentDate = new Date(start.getTime() + start.getTimezoneOffset() * 60000);
-      const endDateStr = leaveRequest.end_date;
-
-      let currentDateStr = currentDate.toISOString().split("T")[0];
-      
-      while (currentDateStr <= endDateStr) {
-        // Check if attendance already exists for this date to avoid duplicates
+      for (const date of eachDate(leaveRequest.start_date, leaveRequest.end_date)) {
+        const status = mapLeaveTypeToAttendanceStatus(leaveRequest.leave_type);
         const existing = await db.Attendance.findOne({
-          where: { employee_id: leaveRequest.employee_id, date: currentDateStr },
+          where: { employee_id: leaveRequest.employee_id, date },
           transaction: t,
         });
 
         if (!existing) {
           await db.Attendance.create({
             employee_id: leaveRequest.employee_id,
-            date: currentDateStr,
-            status: mapLeaveTypeToAttendanceStatus(leaveRequest.leave_type),
+            date,
+            status,
             notes: `Generado automáticamente — Solicitud #${leaveRequest.id}`,
             document_url: leaveRequest.document_url,
             document_key: leaveRequest.document_key,
             document_name: leaveRequest.document_name,
           }, { transaction: t });
         } else {
-           // update existing if needed? For now we just skip or maybe we update. Better to overwrite.
-           await existing.update({
-            status: mapLeaveTypeToAttendanceStatus(leaveRequest.leave_type),
+          // La licencia pisa lo que hubiera ese día, incluidas las horas de una falta parcial.
+          await existing.update({
+            status,
+            hours: null,
             notes: `Sobrescrito automáticamente — Solicitud #${leaveRequest.id}`,
-           }, { transaction: t });
+          }, { transaction: t });
         }
-        
-        currentDate.setDate(currentDate.getDate() + 1);
-        currentDateStr = currentDate.toISOString().split("T")[0];
       }
 
       await t.commit();
@@ -211,6 +237,15 @@ module.exports = {
       }
 
       const previousStatus = leaveRequest.status;
+
+      // Solo una aprobada tiene registros en Presentismo que la cancelación borraría.
+      if (previousStatus === 'approved') {
+        const lockedError = await lockedPeriodError(leaveRequest, t);
+        if (lockedError) {
+          await t.rollback();
+          return res.status(400).json({ error: lockedError });
+        }
+      }
 
       await leaveRequest.update({
         status: 'cancelled',
