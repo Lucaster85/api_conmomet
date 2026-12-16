@@ -33,26 +33,56 @@ function parseHours(hours, employee) {
   return { hours: value >= HOURS_PER_DAY ? null : value };
 }
 
+const isPartialAbsence = (record) =>
+  (record.status === "absent" || record.status === "justified") && record.hours != null;
+
+const formatDay = (date) => date.split("-").reverse().join("/");
+
+const formatDuration = (hours) => {
+  const minutes = Math.round(hours * 60);
+  return [Math.floor(minutes / 60) && `${Math.floor(minutes / 60)} h`, minutes % 60 && `${minutes % 60} min`]
+    .filter(Boolean)
+    .join(" ");
+};
+
 /**
- * Valida el alta de una falta: horas, quincena abierta y un solo registro por empleado y día.
+ * Qué más admite un día que ya tiene registros: solo parciales junto a otros parciales, sumando
+ * hasta 8 horas. Un día completo, unas vacaciones o una licencia no admiten nada más.
+ * Devuelve el mensaje de error, o null si `hours` (null = día completo) entra en el día.
+ */
+async function findDayConflict(employee, date, hours, { excludeId, allowPartials = true } = {}) {
+  const records = (await db.Attendance.findAll({ where: { employee_id: employee.id, date } }))
+    .filter((r) => r.id !== excludeId);
+  if (records.length === 0) return null;
+
+  const who = `${employee.name} ${employee.lastname}`;
+  const day = formatDay(date);
+  const blocking = records.find((r) => !isPartialAbsence(r));
+  if (blocking) return `${who} ya tiene ${EXISTING_LABELS[blocking.status]} el ${day}.`;
+
+  const loaded = records.reduce((sum, r) => sum + Number(r.hours), 0);
+  if (!allowPartials) return `${who} ya tiene ${formatDuration(loaded)} de faltas el ${day}.`;
+  if (hours === null) return `${who} ya tiene faltas parciales el ${day}: no se puede cargar además el día completo.`;
+  if (loaded + hours > HOURS_PER_DAY) {
+    return `${who} ya tiene ${formatDuration(loaded)} de faltas el ${day}: sumando estas se pasan las 8 horas.`;
+  }
+  return null;
+}
+
+/**
+ * Valida el alta de una falta: horas, quincena abierta y que entre en el día.
  * Devuelve { error } o { hours } con las horas a guardar.
  */
-async function checkNewAbsence(employee, date, hours) {
+async function checkNewAbsence(employee, date, hours, { allowPartials = true } = {}) {
   const parsed = parseHours(hours, employee);
   if (parsed.error) return parsed;
 
   if (await findLockedDate(employee, [date])) return { error: LOCKED_PERIOD_ERROR };
 
-  const existing = await db.Attendance.findOne({ where: { employee_id: employee.id, date } });
-  if (existing) {
-    const [year, month, day] = date.split("-");
-    return {
-      duplicate: true,
-      error: `${employee.name} ${employee.lastname} ya tiene ${EXISTING_LABELS[existing.status]} el ${day}/${month}/${year}.`,
-    };
-  }
+  const conflict = await findDayConflict(employee, date, parsed.hours, { allowPartials });
+  if (conflict) return { duplicate: true, error: conflict };
 
   return parsed;
 }
 
-module.exports = { checkNewAbsence, parseHours, hasHours, LOCKED_PERIOD_ERROR };
+module.exports = { checkNewAbsence, findDayConflict, parseHours, hasHours, LOCKED_PERIOD_ERROR };

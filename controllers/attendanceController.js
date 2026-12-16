@@ -2,7 +2,7 @@ const { sendServerError } = require("../helpers/httpErrors");
 const db = require("../models");
 const { uploadToR2, deleteFromR2 } = require("../helpers");
 const { findLockedDate } = require("../services/attendancePeriodGuard");
-const { checkNewAbsence, parseHours, LOCKED_PERIOD_ERROR } = require("../services/attendanceService");
+const { checkNewAbsence, findDayConflict, parseHours, LOCKED_PERIOD_ERROR } = require("../services/attendanceService");
 
 // Presentismo carga solo faltas; vacaciones y licencias salen de Licencias (FLOWS.md §105).
 const ABSENCE_STATUSES = ["absent", "justified"];
@@ -98,6 +98,13 @@ module.exports = {
 
       if (await findLockedDate(employee, [attendance.date])) {
         return res.status(400).json({ error: LOCKED_PERIOD_ERROR });
+      }
+
+      // Solo si cambia el tiempo: corregir el tipo o las notas no altera lo que suma el día.
+      const currentHours = attendance.hours == null ? null : Number(attendance.hours);
+      if (parsed.hours !== currentHours) {
+        const conflict = await findDayConflict(employee, attendance.date, parsed.hours, { excludeId: attendance.id });
+        if (conflict) return res.status(400).json({ error: conflict });
       }
 
       let document_url = attendance.document_url;

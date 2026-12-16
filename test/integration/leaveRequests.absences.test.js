@@ -85,6 +85,19 @@ describe("PUT /leave-requests/:id/approve", () => {
     expect(record.hours).toBeNull();
   });
 
+  it("reemplaza todos los parciales de un día, no solo uno", async () => {
+    const employee = await createEmployee();
+    for (const hours of [1, 2]) {
+      await db.Attendance.create({ employee_id: employee.id, date: "2026-03-14", status: "absent", hours });
+    }
+    const request = await createRequest(employee, { leave_type: "medical_leave" });
+
+    await approve(await actorFor(), request);
+
+    const records = await db.Attendance.findAll({ where: { employee_id: employee.id, date: "2026-03-14" } });
+    expect(records.map((r) => r.status)).toEqual(["medical_leave"]);
+  });
+
   it("no aprueba si algún día cae en una quincena pagada", async () => {
     const employee = await createEmployee();
     const request = await createRequest(employee);

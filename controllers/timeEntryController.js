@@ -161,7 +161,8 @@ module.exports = {
         const employee = await db.Employee.findByPk(employee_ids[0]);
         if (!employee) return res.status(400).json({ error: "Empleado no encontrado." });
 
-        const checked = await checkNewAbsence(employee, date, late_hours);
+        // Desde acá no se suma a una falta ya cargada: evita descontar dos veces la misma llegada tarde.
+        const checked = await checkNewAbsence(employee, date, late_hours, { allowPartials: false });
         if (checked.error) {
           const hint = checked.duplicate ? " Se corrige desde Presentismo." : "";
           return res.status(400).json({ error: `${checked.error}${hint}` });

@@ -855,8 +855,10 @@ module.exports = {
         const plain = entry.toJSON();
         const empAttendance = attendanceByEmployee[entry.employee_id] || [];
         plain.attendance = empAttendance;
-        plain.absent_unjustified = empAttendance.filter(a => a.status === "absent").length;
-        plain.absent_justified = empAttendance.filter(a => a.status === "justified").length;
+        // Días, no registros: un día puede tener varias faltas parciales.
+        const absentDays = (status) => new Set(empAttendance.filter(a => a.status === status).map(a => a.date)).size;
+        plain.absent_unjustified = absentDays("absent");
+        plain.absent_justified = absentDays("justified");
         plain.medical_leave_count = empAttendance.filter(a => a.status === "medical_leave").length;
         plain.vacation_count = empAttendance.filter(a => a.status === "vacation").length;
         plain.perfect_attendance = empAttendance.length === 0;
@@ -1162,6 +1164,8 @@ module.exports = {
             date: { [Op.between]: timeEntryDateRange },
             status: "absent",
           },
+          distinct: true,
+          col: "date",
         });
 
         // Sum advances for this period (shared by both engines).

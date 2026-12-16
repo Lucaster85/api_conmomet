@@ -83,15 +83,51 @@ describe("POST /attendance", () => {
     expect(res.status).toBe(400);
   });
 
-  it("no deja cargar dos registros el mismo día", async () => {
+  it("deja sumar una salida temprana a una llegada tarde del mismo día", async () => {
     const actor = await writer();
     const employee = await createEmployee();
     await load(actor, employee, { hours: 1 });
 
-    const res = await load(actor, employee, { hours: 2 });
+    const res = await load(actor, employee, { status: "justified", hours: 2 });
+
+    expect(res.status).toBe(201);
+    expect(await db.Attendance.count({ where: { employee_id: employee.id } })).toBe(2);
+  });
+
+  it("no deja que los parciales del día pasen las 8 horas", async () => {
+    const actor = await writer();
+    const employee = await createEmployee();
+    await load(actor, employee, { hours: 6.5 });
+
+    const res = await load(actor, employee, { hours: 1.75 });
 
     expect(res.status).toBe(400);
-    expect(res.body.error).toContain("ya tiene una falta injustificada");
+    expect(res.body.error).toContain("6 h 30 min");
+  });
+
+  it("no deja sumar un día completo a un parcial", async () => {
+    const actor = await writer();
+    const employee = await createEmployee();
+    await load(actor, employee, { hours: 1 });
+
+    const res = await load(actor, employee);
+
+    expect(res.status).toBe(400);
+  });
+
+  it.each([
+    [{ status: "absent" }, "una falta injustificada"],
+    [{ status: "vacation" }, "vacaciones"],
+    [{ status: "medical_leave" }, "una licencia médica"],
+  ])("un día con %j no admite un parcial", async (existing, label) => {
+    const actor = await writer();
+    const employee = await createEmployee();
+    await db.Attendance.create({ employee_id: employee.id, date: "2026-03-05", ...existing });
+
+    const res = await load(actor, employee, { hours: 1 });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain(`ya tiene ${label}`);
   });
 
   it.each(["closed", "paid"])("bloquea a un quincenal en una quincena %s", async (status) => {
@@ -171,6 +207,28 @@ describe("PUT /attendance/:id", () => {
     expect(res.status).toBe(400);
   });
 
+  it("no deja agrandar un parcial hasta pasar las 8 horas del día", async () => {
+    const actor = await writer();
+    const employee = await createEmployee();
+    await record(employee, { hours: 6 });
+    const att = await record(employee, { hours: 1 });
+
+    const res = await put(actor, att, { status: "absent", hours: 3 });
+
+    expect(res.status).toBe(400);
+  });
+
+  it("deja cambiar el tipo de un parcial aunque haya otro ese día", async () => {
+    const actor = await writer();
+    const employee = await createEmployee();
+    await record(employee, { hours: 6 });
+    const att = await record(employee, { hours: 2 });
+
+    const res = await put(actor, att, { status: "justified", hours: 2 });
+
+    expect(res.status).toBe(200);
+  });
+
   it("bloquea en una quincena cerrada", async () => {
     const actor = await writer();
     const att = await record(await createEmployee({ pay_type: "biweekly_fixed" }));
@@ -244,5 +302,21 @@ describe("DELETE /attendance/:id", () => {
     const res = await remove(actor, att);
 
     expect(res.status).toBe(200);
+  });
+});
+
+describe("GET /payroll/:payPeriodId con faltas parciales", () => {
+  it("cuenta días con falta, no registros", async () => {
+    const actor = await createActor({ permissions: ["payroll_read"] });
+    const employee = await createEmployee({ pay_type: "biweekly_fixed" });
+    const period = await createPeriod("first_half", "open");
+    await db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status: "draft" });
+    for (const hours of [1, 2]) {
+      await db.Attendance.create({ employee_id: employee.id, date: "2026-03-05", status: "absent", hours });
+    }
+
+    const res = await as(actor).get(`/payroll/${period.id}`);
+
+    expect(res.body.data[0].absent_unjustified).toBe(1);
   });
 });

@@ -105,6 +105,17 @@ describe("POST /time-entries con llegada tarde", () => {
     expect(await entriesOf(employee)).toHaveLength(0);
   });
 
+  it("no suma a un parcial ya cargado: evita descontar dos veces", async () => {
+    const employee = await createEmployee();
+    await db.Attendance.create({ employee_id: employee.id, date: "2026-03-05", status: "absent", hours: 2 });
+
+    const res = await load(await writer(), [employee]);
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain("Se corrige desde Presentismo");
+    expect(await absencesOf(employee)).toHaveLength(1);
+  });
+
   it("si las horas se superponen no carga la falta", async () => {
     const employee = await createEmployee();
     const actor = await writer();

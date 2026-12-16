@@ -169,7 +169,7 @@ module.exports = {
       // Generate Attendance records
       for (const date of eachDate(leaveRequest.start_date, leaveRequest.end_date)) {
         const status = mapLeaveTypeToAttendanceStatus(leaveRequest.leave_type);
-        const existing = await db.Attendance.findOne({
+        const [existing, ...others] = await db.Attendance.findAll({
           where: { employee_id: leaveRequest.employee_id, date },
           transaction: t,
         });
@@ -185,7 +185,8 @@ module.exports = {
             document_name: leaveRequest.document_name,
           }, { transaction: t });
         } else {
-          // La licencia pisa lo que hubiera ese día, incluidas las horas de una falta parcial.
+          // La licencia pisa lo que hubiera ese día, incluidas las faltas parciales.
+          for (const other of others) await other.destroy({ transaction: t });
           await existing.update({
             status,
             hours: null,
