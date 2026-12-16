@@ -8,6 +8,7 @@ const { recordAudit } = require("./auditLogService");
 const { round2 } = require("../helpers/payrollCalculations");
 const { revertLoanInstallments, rebuildCarryover, LoanCarryoverError } = require("./loanCarryover");
 const { findTerminationOfEntry } = require("./finalPayrollService");
+const { semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 
 class PayrollEntryDiscardError extends Error {
   constructor(message, status = 400) {
@@ -18,6 +19,8 @@ class PayrollEntryDiscardError extends Error {
 }
 
 const formatPeriodLabel = (period) => {
+  // El aguinaldo abarca el semestre: se nombra como tal, no por sus fechas.
+  if (period.type === "sac") return sacLabel(period.year, semesterOfMonth(period.month));
   const short = (iso) => iso.split("-").slice(1).reverse().join("/");
   return `${short(period.start_date)} – ${short(period.end_date)}`;
 };

@@ -343,7 +343,7 @@ function assembleConcepts(p) {
   };
 
   push("wages", p.wages.amount < 0 ? "Haberes pagados de más" : "Haberes del período no liquidado", p.wages, { group: "remunerative" });
-  push("sac_proportional", "SAC proporcional", p.sacProportional, { group: "remunerative" });
+  push("sac_proportional", p.sacProportional.amount < 0 ? "SAC pagado de más" : "SAC proporcional", p.sacProportional, { group: "remunerative" });
   for (const prev of p.sacPreviousSemesters || []) {
     push(`sac_previous_${prev.year}_${prev.semester}`, prev.label, prev, { group: "remunerative" });
   }
