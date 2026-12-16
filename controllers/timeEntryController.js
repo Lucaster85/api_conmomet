@@ -4,6 +4,8 @@ const db = require("../models");
 const { recordAudit } = require("../services/auditLogService");
 const { findTerminationInForce } = require("../services/terminationGuards");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
+const { userHasPermission } = require("../helpers");
+const { checkNewAbsence, hasHours } = require("../services/attendanceService");
 
 /**
  * Calcula horas regulares a partir de check_in y check_out.
@@ -87,7 +89,7 @@ module.exports = {
    * Carga batch: acepta employee_ids (array) y crea un registro por cada uno.
    */
   create: async (req, res) => {
-    const { employee_ids, project_id, plant_id, date, check_in, check_out, concept_id, overtime_50_hours, overtime_100_hours, is_late, notes, is_plant_hours, supervisor_id, vehicle_id, generates_oca, budget_item_type_id } = req.body;
+    const { employee_ids, project_id, plant_id, date, check_in, check_out, concept_id, overtime_50_hours, overtime_100_hours, is_late, notes, is_plant_hours, supervisor_id, vehicle_id, generates_oca, budget_item_type_id, late_hours, late_justified } = req.body;
 
     if (!employee_ids || !Array.isArray(employee_ids) || employee_ids.length === 0) {
       return res.status(400).json({ error: "Debe seleccionar al menos un empleado." });
@@ -145,6 +147,36 @@ module.exports = {
     }
 
     try {
+      // Llegada tarde (FLOWS.md §106): además de las horas, carga la falta parcial en Presentismo.
+      // Se valida antes de guardar nada, para que no quede la hora sin su falta.
+      let absence = null;
+      if (hasHours(late_hours)) {
+        // Descuenta sueldo: pide el mismo permiso que cargar la falta desde Presentismo.
+        if (!userHasPermission(req.user, "attendance_write")) {
+          return res.status(401).json({ error: "No tenés permiso para registrar faltas en Presentismo.", code: "forbidden" });
+        }
+        if (employee_ids.length !== 1) {
+          return res.status(400).json({ error: "La llegada tarde se carga de a un empleado." });
+        }
+        const employee = await db.Employee.findByPk(employee_ids[0]);
+        if (!employee) return res.status(400).json({ error: "Empleado no encontrado." });
+
+        // Desde acá no se suma a una falta ya cargada: evita descontar dos veces la misma llegada tarde.
+        const checked = await checkNewAbsence(employee, date, late_hours, { allowPartials: false });
+        if (checked.error) {
+          const hint = checked.duplicate ? " Se corrige desde Presentismo." : "";
+          return res.status(400).json({ error: `${checked.error}${hint}` });
+        }
+
+        absence = {
+          employee_id: employee.id,
+          date,
+          status: late_justified ? "justified" : "absent",
+          hours: checked.hours,
+          notes: "Llegada tarde — cargada desde Carga de horas",
+        };
+      }
+
       const holiday = await db.Holiday.findOne({ where: { date } });
       const created = [];
       const errors = [];
@@ -218,28 +250,31 @@ module.exports = {
         const isSupervisor = req.user.id !== employee.user_id;
         const entryStatus = isSupervisor ? "approved" : "pending";
 
-        const entry = await db.TimeEntry.create({
-          employee_id: empId,
-          project_id: project_id || null,
-          plant_id: plant_id || null,
-          concept_id: concept_id || null,
-          budget_item_type_id: budget_item_type_id || null,
-          is_plant_hours: finalIsPlantHours,
-          generates_oca: finalGeneratesOca,
-          supervisor_id: supervisor_id || null,
-          vehicle_id: vehicle_id || null,
-          date,
-          check_in,
-          check_out,
-          regular_hours,
-          overtime_50_hours: finalOt50,
-          overtime_100_hours: finalOt100,
-          is_late: is_late || false,
-          notes,
-          registered_by: req.user.id,
-          approved_by: isSupervisor ? req.user.id : null,
-          approved_at: isSupervisor ? new Date() : null,
-          status: entryStatus,
+        const entry = await db.sequelize.transaction(async (transaction) => {
+          if (absence) await db.Attendance.create(absence, { transaction });
+          return db.TimeEntry.create({
+            employee_id: empId,
+            project_id: project_id || null,
+            plant_id: plant_id || null,
+            concept_id: concept_id || null,
+            budget_item_type_id: budget_item_type_id || null,
+            is_plant_hours: finalIsPlantHours,
+            generates_oca: finalGeneratesOca,
+            supervisor_id: supervisor_id || null,
+            vehicle_id: vehicle_id || null,
+            date,
+            check_in,
+            check_out,
+            regular_hours,
+            overtime_50_hours: finalOt50,
+            overtime_100_hours: finalOt100,
+            is_late: !!absence || is_late || false,
+            notes,
+            registered_by: req.user.id,
+            approved_by: isSupervisor ? req.user.id : null,
+            approved_at: isSupervisor ? new Date() : null,
+            status: entryStatus,
+          }, { transaction });
         });
 
         created.push(entry);

@@ -30,16 +30,15 @@ async function getVacationBalance(employee, year = new Date().getFullYear()) {
     const hiredThisYear = String(employee.hire_date).slice(0, 4) === String(year);
     let unjustifiedAbsenceDays = 0;
     if (hiredThisYear) {
-      const absences = await db.Attendance.findAll({
+      // Solo días completos: quien llegó tarde (falta parcial, con `hours`) trabajó ese día.
+      unjustifiedAbsenceDays = await db.Attendance.count({
         where: {
           employee_id: employee.id,
           status: "absent",
+          hours: null,
           date: { [Op.between]: [`${year}-01-01`, `${year}-12-31`] },
         },
-        attributes: ["hours"],
       });
-      // `hours` null = día completo; un valor parcial (mensualizados) cuenta como fracción de jornada.
-      unjustifiedAbsenceDays = absences.reduce((sum, a) => sum + (a.hours == null ? 1 : Number(a.hours) / 8), 0);
     }
     entitlement = calculateVacationEntitlement({ hireDate: employee.hire_date, year, workWeek, unjustifiedAbsenceDays });
   }

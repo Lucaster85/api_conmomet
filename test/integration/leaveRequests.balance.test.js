@@ -94,6 +94,17 @@ describe("GET /leave-requests/balance/:employeeId", () => {
     expect(after.entitlement.worked_days).toBe(before.entitlement.worked_days - 2);
   });
 
+  it("una falta parcial (llegada tarde) no resta días trabajados", async () => {
+    const actor = await createActor({ permissions: ["leave_requests_read"] });
+    const employee = await createEmployee({ hire_date: `${YEAR}-11-02` });
+    const before = await balanceOf(actor, employee);
+
+    await db.Attendance.create({ employee_id: employee.id, date: `${YEAR}-11-05`, status: "absent", hours: 3 });
+    const after = await balanceOf(actor, employee);
+
+    expect(after.entitlement.worked_days).toBe(before.entitlement.worked_days);
+  });
+
   it("de lunes a viernes cuenta menos días hábiles que de lunes a sábado", async () => {
     const actor = await createActor({ permissions: ["leave_requests_read"] });
     const employee = await createEmployee({ hire_date: `${YEAR}-11-02` });
