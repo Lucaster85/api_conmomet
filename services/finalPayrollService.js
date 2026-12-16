@@ -70,8 +70,10 @@ function buildFinalLines({ calculation, employee, termination }) {
       lineType = item.amount < 0 ? "overpaid_deduction" : "final_days";
       if (b.range) label = `${item.amount < 0 ? "Haberes pagados de más" : "Haberes"} del ${fmtDate(b.range.from)} al ${fmtDate(b.range.to)}`;
     } else if (item.key === "sac_proportional") {
-      lineType = "sac_proportional";
-      label = `${b.label} (proporcional)`;
+      // Negativo = del aguinaldo ya liquidado se pagó más de lo que correspondía.
+      lineType = item.amount < 0 ? "overpaid_deduction" : "sac_proportional";
+      if (item.amount < 0) label = `${b.label} pagado de más`;
+      else label = b.liquidated > 0 ? `${b.label} (proporcional, menos lo ya liquidado)` : `${b.label} (proporcional)`;
     } else if (item.key.startsWith("sac_previous_")) {
       lineType = "sac_proportional";
     } else if (item.key === "vacation_unused") {

@@ -2,8 +2,8 @@
 // Etapa 2 del SAC (PLAN_SAC.md §9): alta automática del período, liquidación (generate sobre un
 // período `sac`), detalle con desglose, Resumen de costos y portal del empleado.
 //
-// Los casos de liquidación usan el 1er semestre de 2026 (la 2Q de junio ya pasó, así que "Generar"
-// está habilitado); el de "antes del día 16" usa un semestre futuro.
+// "Generar" no tiene guarda de fecha (PLAN_APERTURA_SAC.md §3.3). La apertura manual, en cambio, rechaza
+// semestres que no empezaron: por eso usa 2025/2026 (ya empezados) y 2099 para el caso futuro.
 const db = require("../../models");
 const { createActor, as } = require("../helpers/auth");
 
@@ -77,13 +77,24 @@ describe("alta automática del período SAC", () => {
     expect(await db.PayPeriod.count({ where: { type: "sac" } })).toBe(1);
   });
 
-  it("la 2Q de junio crea el del 1er semestre, y una 1Q o una 2Q de otro mes no crean nada", async () => {
+  it("la 1Q de diciembre ya crea el aguinaldo y la 2Q posterior no lo duplica", async () => {
     const actor = await createActor({ role: "admin" });
-    await as(actor).post("/pay-periods").send({ month: 6, year: 2027, type: "first_half" });
+    const first = await as(actor).post("/pay-periods").send({ month: 12, year: 2027, type: "first_half" });
+    expect(first.status).toBe(201);
+    expect(first.body.sac_period).toMatchObject({ type: "sac", month: 12, year: 2027 });
+
+    const second = await as(actor).post("/pay-periods").send({ month: 12, year: 2027, type: "second_half" });
+    expect(second.status).toBe(201);
+    expect(await db.PayPeriod.count({ where: { type: "sac", year: 2027 } })).toBe(1);
+  });
+
+  it("junio crea el del 1er semestre, y una quincena de otro mes no crea nada", async () => {
+    const actor = await createActor({ role: "admin" });
     await as(actor).post("/pay-periods").send({ month: 5, year: 2027, type: "second_half" });
+    await as(actor).post("/pay-periods").send({ month: 11, year: 2027, type: "first_half" });
     expect(await db.PayPeriod.count({ where: { type: "sac" } })).toBe(0);
 
-    await as(actor).post("/pay-periods").send({ month: 6, year: 2027, type: "second_half" });
+    await as(actor).post("/pay-periods").send({ month: 6, year: 2027, type: "first_half" });
     const sac = await db.PayPeriod.findOne({ where: { type: "sac" } });
     expect(sac).toMatchObject({ month: 6, year: 2027, start_date: "2027-01-01", end_date: "2027-06-30" });
   });
@@ -114,19 +125,19 @@ describe("alta automática del período SAC", () => {
     expect(res.status).toBe(400);
   });
 
-  it("POST /pay-periods/sac crea el que falta para una 2Q ya existente y rechaza el duplicado", async () => {
-    await quincena(2027, 12, "second_half");
+  it("POST /pay-periods/sac abre el aguinaldo sin quincenas y rechaza el duplicado", async () => {
     const actor = await createActor({ role: "admin" });
 
-    const first = await as(actor).post("/pay-periods/sac").send({ year: 2027, semester: 2 });
+    const first = await as(actor).post("/pay-periods/sac").send({ year: 2025, semester: 2 });
     expect(first.status).toBe(201);
-    const again = await as(actor).post("/pay-periods/sac").send({ year: 2027, semester: 2 });
+    expect(first.body.data).toMatchObject({ type: "sac", month: 12, year: 2025, start_date: "2025-07-01", end_date: "2025-12-31" });
+    const again = await as(actor).post("/pay-periods/sac").send({ year: 2025, semester: 2 });
     expect(again.status).toBe(400);
   });
 
-  it("POST /pay-periods/sac exige que exista la 2Q de ese mes", async () => {
+  it("POST /pay-periods/sac rechaza un semestre que todavía no empezó", async () => {
     const actor = await createActor({ role: "admin" });
-    const res = await as(actor).post("/pay-periods/sac").send({ year: 2027, semester: 1 });
+    const res = await as(actor).post("/pay-periods/sac").send({ year: 2099, semester: 1 });
     expect(res.status).toBe(400);
     expect(await db.PayPeriod.count({ where: { type: "sac" } })).toBe(0);
   });
@@ -139,12 +150,31 @@ describe("alta automática del período SAC", () => {
 });
 
 describe("POST /payroll/:id/generate sobre un período sac", () => {
-  it("rechaza generar antes del día 16 de la 2Q de cierre", async () => {
+  it("genera antes de la 2Q de cierre, usando solo lo confirmado", async () => {
+    const emp = await createEmployee({ pay_type: "monthly", monthly_salary: 900000 });
+    await confirmedEntry(emp, 2099, 11, "second_half", 800000);
+    await confirmedEntry(emp, 2099, 12, "first_half", 500000, "draft");
     const period = await sacPeriod(2099, 12);
     const actor = await createActor({ role: "admin" });
+
     const res = await as(actor).post(`/payroll/${period.id}/generate`).send({});
-    expect(res.status).toBe(400);
-    expect(await db.PayrollEntry.count({ where: { pay_period_id: period.id } })).toBe(0);
+    expect(res.status).toBe(201);
+    const entry = await db.PayrollEntry.findOne({ where: { pay_period_id: period.id, employee_id: emp.id } });
+    expect(Number(entry.gross_amount)).toBe(400000);
+  });
+
+  it("marca el detalle como estimación hasta que se cierra la 2Q del mes de cierre", async () => {
+    const period = await sacPeriod(2026, 6);
+    const actor = await createActor({ role: "admin" });
+    const get = () => as(actor).get(`/payroll/${period.id}`);
+
+    expect((await get()).body.is_estimate).toBe(true); // sin 2Q
+
+    const second = await quincena(2026, 6, "second_half");
+    expect((await get()).body.is_estimate).toBe(true); // 2Q abierta
+
+    await second.update({ status: "closed" });
+    expect((await get()).body.is_estimate).toBe(false);
   });
 
   it("liquida la mitad del mejor mes del semestre, en una línea sac", async () => {
@@ -363,5 +393,40 @@ describe("lookup de quincenas", () => {
     const res = await as(actor).get("/lookup/pay-periods");
     expect(res.status).toBe(200);
     expect(res.body.data).toHaveLength(1);
+  });
+});
+
+describe("el aguinaldo antes del 16 del mes de cierre queda en borrador", () => {
+  const draftSac = async (year) => {
+    const emp = await createEmployee();
+    const period = await sacPeriod(year, 12);
+    const entry = await db.PayrollEntry.create({ employee_id: emp.id, pay_period_id: period.id, status: "draft", gross_amount: 1000, net_amount: 1000 });
+    return { period, entry };
+  };
+
+  it("no se confirma ni se cierra", async () => {
+    const { period, entry } = await draftSac(2099);
+    const actor = await createActor({ role: "admin" });
+
+    const confirm = await as(actor).put(`/payroll/${entry.id}/confirm`);
+    expect(confirm.status).toBe(400);
+    expect(confirm.body.error).toMatch(/16\/12\/2099/);
+    expect((await as(actor).put(`/pay-periods/${period.id}/close`).send({})).status).toBe(400);
+    await entry.reload();
+    expect(entry.status).toBe("draft");
+  });
+
+  it("no se paga aunque estuviera confirmado", async () => {
+    const { entry } = await draftSac(2099);
+    await entry.update({ status: "confirmed" });
+    const actor = await createActor({ role: "admin" });
+    expect((await as(actor).put(`/payroll/${entry.id}/pay`)).status).toBe(400);
+  });
+
+  it("pasada la fecha se confirma y se paga", async () => {
+    const { entry } = await draftSac(2025);
+    const actor = await createActor({ role: "admin" });
+    expect((await as(actor).put(`/payroll/${entry.id}/confirm`)).status).toBe(200);
+    expect((await as(actor).put(`/payroll/${entry.id}/pay`)).status).toBe(200);
   });
 });

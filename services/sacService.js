@@ -9,8 +9,6 @@ const {
 const { round2 } = require("../helpers/payrollCalculations");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 
-const pad = (n) => String(n).padStart(2, "0");
-
 /** Mes (6 | 12) con el que se identifica el período SAC de un semestre. */
 const sacMonthOf = (semester) => (semester === 1 ? 6 : 12);
 
@@ -20,11 +18,15 @@ function todayArgentina(now = new Date()) {
 }
 
 /**
- * Primer día en que se puede generar el SAC: el inicio de la 2Q del mes de cierre del semestre
- * (día 16 de junio / diciembre) — antes de eso la quincena todavía no empezó (PLAN_SAC.md §5.1).
+ * Motivo por el que un período todavía no se puede confirmar, cerrar ni pagar: un aguinaldo antes
+ * del 16 del mes de cierre (junio / diciembre) es solo una estimación y queda en borrador
+ * (PLAN_APERTURA_SAC.md §8). `null` para cualquier otro período.
  */
-function sacGenerationStartDate(period) {
-  return `${period.year}-${pad(period.month)}-16`;
+function sacPaymentBlockedReason(period) {
+  if (period?.type !== "sac") return null;
+  const month = String(period.month).padStart(2, "0");
+  if (todayArgentina() >= `${period.year}-${month}-16`) return null;
+  return `El aguinaldo se puede confirmar y pagar desde el 16/${month}/${period.year}. Hasta entonces queda en borrador, como estimación.`;
 }
 
 async function findSacPeriod(year, semester, transaction) {
@@ -305,7 +307,7 @@ async function buildSacAdjustmentLines({ employee, period, lines, grossAmount, a
 module.exports = {
   sacMonthOf,
   todayArgentina,
-  sacGenerationStartDate,
+  sacPaymentBlockedReason,
   findSacPeriod,
   ensureSacPeriod,
   loadSemesterEntries,

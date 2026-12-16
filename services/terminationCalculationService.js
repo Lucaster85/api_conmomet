@@ -10,7 +10,7 @@ const { deductibleAdvanceWhere } = require("../helpers/salaryAdvanceScope");
 const { calculateVacationDays } = require("../helpers/vacationDays");
 const { semesterBounds, semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 const calc = require("../helpers/terminationCalculations");
-const { loadEntriesByMonths, computeEmployeeSac, findSacPeriod, pendingSacDifference } = require("./sacService");
+const { loadEntriesByMonths, computeEmployeeSac, findSacPeriod, pendingSacDifference, sumSacAdjustments } = require("./sacService");
 const { previewLoanSettlementFor, LoanSettlementError } = require("./loanSettlement");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 
@@ -133,8 +133,28 @@ async function computeWages(employee, termination) {
   };
 }
 
-/** SAC del semestre del egreso, contando los haberes de la propia liquidación final en su mes. */
-function computeSacProportional({ employee, termination, entries, wagesAmount }) {
+/**
+ * Lo que ya se liquidó (confirmado o pagado) del aguinaldo de un semestre: la línea `sac` de su
+ * período más las diferencias cargadas después.
+ */
+async function liquidatedSac(employeeId, year, semester) {
+  const sacPeriod = await findSacPeriod(year, semester);
+  if (!sacPeriod) return 0;
+  const entry = await db.PayrollEntry.findOne({
+    where: { employee_id: employeeId, pay_period_id: sacPeriod.id, status: { [Op.in]: ["confirmed", "paid"] } },
+    include: [{ model: db.PayrollLine, as: "lines", attributes: ["line_type", "subtotal"], required: false }],
+  });
+  if (!entry) return 0;
+  const lines = entry.lines.filter((l) => l.line_type === "sac").reduce((s, l) => s + Number(l.subtotal), 0);
+  return round2(lines + (await sumSacAdjustments({ employeeId, sacPeriodId: sacPeriod.id })));
+}
+
+/**
+ * SAC del semestre del egreso, contando los haberes de la propia liquidación final en su mes y
+ * restando el aguinaldo que ya se liquidó de ese semestre. Si se pagó más de lo que corresponde a
+ * los días trabajados, el monto queda negativo (descuento).
+ */
+async function computeSacProportional({ employee, termination, entries, wagesAmount }) {
   const [ty, tm] = termination.termination_date.split("-").map(Number);
   const semester = semesterOfMonth(tm);
   const semesterEntries = [...entries];
@@ -144,9 +164,12 @@ function computeSacProportional({ employee, termination, entries, wagesAmount })
   const sac = computeEmployeeSac({
     entries: semesterEntries, hireDate: employee.hire_date, year: ty, semester, terminationDate: termination.termination_date,
   });
+  const liquidated = await liquidatedSac(employee.id, ty, semester);
   return {
-    amount: sac.amount,
+    amount: round2(sac.amount - liquidated),
     breakdown: {
+      proportional: sac.amount,
+      liquidated,
       label: sacLabel(ty, semester),
       year: ty,
       semester,
@@ -310,7 +333,7 @@ async function calculateTermination(termination) {
   });
 
   const wages = await computeWages(employee, termination);
-  const sacProportional = computeSacProportional({ employee, termination, entries, wagesAmount: wages.amount });
+  const sacProportional = await computeSacProportional({ employee, termination, entries, wagesAmount: wages.amount });
   const sacPreviousSemesters = await computeSacPreviousSemester({ employee, termination, entries });
 
   // Con un acuerdo de pago activo la indemnización se paga en cuotas: sale de la liquidación final y

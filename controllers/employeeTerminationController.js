@@ -68,7 +68,22 @@ const holidayDates = async () => {
  * quincena que alcanza o supera la fecha de egreso se liquidaría dos veces con la final y
  * pagaría días posteriores al egreso, así que confirmar las elimina revirtiendo lo que ya
  * imputaban (`discardDraftEntry`) y sus haberes hasta la fecha de egreso van a la final.
+ *
+ * Lo mismo con el aguinaldo en borrador de un semestre que la final ya paga (PLAN_APERTURA_SAC.md):
+ * el del egreso y, si egresa en enero o julio, el anterior, que la final liquida como "sin
+ * liquidar". El de un semestre anterior que la final no toca se sigue debiendo y no se elimina.
  */
+const absorbedPeriodsWhere = (terminationDate) => {
+  const [year, month] = terminationDate.split("-").map(Number);
+  const where = [
+    { type: { [Op.notIn]: NON_QUINCENA_TYPES }, end_date: { [Op.gte]: terminationDate } },
+    { type: "sac", end_date: { [Op.gte]: terminationDate } },
+  ];
+  if (month === 1) where.push({ type: "sac", year: year - 1, month: 12 });
+  if (month === 7) where.push({ type: "sac", year, month: 6 });
+  return { [Op.or]: where };
+};
+
 const findBlockingDraftEntries = (termination, transaction) =>
   db.PayrollEntry.findAll({
     where: { employee_id: termination.employee_id, status: "draft" },
@@ -78,10 +93,7 @@ const findBlockingDraftEntries = (termination, transaction) =>
         as: "payPeriod",
         required: true,
         attributes: ["id", "type", "year", "month", "start_date", "end_date", "status"],
-        where: {
-          type: { [Op.notIn]: NON_QUINCENA_TYPES },
-          end_date: { [Op.gte]: termination.termination_date },
-        },
+        where: absorbedPeriodsWhere(termination.termination_date),
       },
     ],
     // De la más nueva a la más vieja: así se descartan sin que una quede cobrando saldos
@@ -165,6 +177,7 @@ const buildDetail = async (termination, req) => {
       detail.draft_entries_to_discard = draftEntries.map((entry) => ({
         entry_id: entry.id,
         pay_period_id: entry.pay_period_id,
+        period_type: entry.payPeriod.type,
         period_label: formatPeriodLabel(entry.payPeriod),
         start_date: entry.payPeriod.start_date,
         end_date: entry.payPeriod.end_date,
@@ -403,6 +416,12 @@ module.exports = {
       if (draftEntries.length > 0 && !discardDraftEntries) {
         await t.rollback();
         const errors = draftEntries.map((entry) => {
+          if (entry.payPeriod.type === "sac") {
+            return (
+              `Tiene una liquidación en borrador del aguinaldo (${formatPeriodLabel(entry.payPeriod)}). ` +
+              `Confirmá la baja eligiendo liquidar todo en la liquidación final (se elimina ese borrador).`
+            );
+          }
           const canDeleteFromLiquidaciones = entry.payPeriod.status !== "paid";
           return (
             `Tiene una liquidación en borrador en la quincena ${formatPeriodLabel(entry.payPeriod)}. ` +
@@ -415,7 +434,7 @@ module.exports = {
       if (draftEntries.length > 0 && discardDraftEntries && !userHasPermission(req.user, "payroll_write")) {
         await t.rollback();
         return res.status(400).json({
-          error: "Para eliminar el borrador de la quincena necesitás permiso de liquidaciones; pedíselo a quien liquida o que lo elimine desde Liquidaciones.",
+          error: "Para eliminar la liquidación en borrador necesitás permiso de liquidaciones; pedile a quien liquida que confirme la baja.",
         });
       }
 
