@@ -277,6 +277,8 @@ router.put("/time-entries/:id/approve", verifyToken, authPermission, timeEntryCo
 router.get("/attendance", verifyToken, authPermission, attendanceController.getAll);
 router.post("/attendance", verifyToken, authPermission, upload.single('file'), attendanceController.create);
 router.put("/attendance/:id", verifyToken, authPermission, upload.single('file'), attendanceController.update);
+// Sin permiso attendance_delete propio: borrar una falta mal cargada es parte de editarlas.
+router.delete("/attendance/:id", verifyToken, requirePermission("attendance_update"), attendanceController.destroy);
 
 /* QUINCENAS */
 router.get("/pay-periods", verifyToken, authPermission, payPeriodController.getAll);
