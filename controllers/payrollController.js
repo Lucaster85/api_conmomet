@@ -12,7 +12,7 @@ const { semesterOfMonth, sacLabel } = require("../helpers/sacCalculations");
 const { NON_QUINCENA_TYPES } = require("../helpers/payPeriodTypes");
 const { VACATION_PAY_MODES, getFixedSalaryVacationMode } = require("../helpers/vacationPayMode");
 const { INDEMNITY_LINE_TYPES, FinalPayrollError, findTerminationOfEntry, confirmFinalEntry, onFinalEntryPaid, computePendingDebt } = require("../services/finalPayrollService");
-const { todayArgentina, sacGenerationStartDate, loadSemesterEntries, hasSemesterEntry, computeEmployeeSac, buildSacAdjustmentLines } = require("../services/sacService");
+const { sacPaymentBlockedReason, loadSemesterEntries, hasSemesterEntry, computeEmployeeSac, buildSacAdjustmentLines } = require("../services/sacService");
 const { findCurrentTerminationsFor } = require("../services/terminationGuards");
 const { discardDraftEntry, PayrollEntryDiscardError } = require("../services/payrollEntryDiscard");
 
@@ -443,7 +443,6 @@ async function generateFlexibleLines(emp, period, timeEntries, holidays, vacatio
 }
 
 
-const formatIsoDate = (iso) => iso.split("-").reverse().join("/");
 
 /**
  * Detalle de un período `final` (liquidaciones finales de los egresos del mes): una entry por
@@ -494,11 +493,6 @@ async function getFinalByPeriod(req, res, period) {
 async function generateSac(req, res, period) {
   const year = period.year;
   const semester = semesterOfMonth(period.month);
-
-  const startDate = sacGenerationStartDate(period);
-  if (todayArgentina() < startDate) {
-    return res.status(400).json({ error: `El aguinaldo se puede generar desde el ${formatIsoDate(startDate)}, cuando empieza la 2Q.` });
-  }
 
   const employees = await db.Employee.findAll({ where: { status: "active" } });
   const entriesByEmployee = await loadSemesterEntries({ year, semester, employeeIds: employees.map((e) => e.id) });
@@ -674,7 +668,15 @@ async function getSacByPeriod(req, res, period) {
     return plain;
   });
 
-  return res.status(200).json({ count: data.length, data, period });
+  // Mientras la 2Q del mes de cierre no esté cerrada, al cálculo le puede faltar parte del mes: la
+  // pantalla avisa que es una estimación (PLAN_APERTURA_SAC.md §3.4).
+  const closingHalf = await db.PayPeriod.findOne({
+    where: { year, month: period.month, type: "second_half" },
+    attributes: ["status"],
+  });
+  const is_estimate = !closingHalf || closingHalf.status === "open";
+
+  return res.status(200).json({ count: data.length, data, period, is_estimate });
 }
 
 
@@ -1525,6 +1527,8 @@ module.exports = {
       const entry = await db.PayrollEntry.findByPk(req.params.id);
       if (!entry) return res.status(404).json({ error: "Liquidación no encontrada." });
       if (entry.status !== "draft") return res.status(400).json({ error: "Solo se pueden confirmar liquidaciones en borrador." });
+      const blocked = sacPaymentBlockedReason(await db.PayPeriod.findByPk(entry.pay_period_id));
+      if (blocked) return res.status(400).json({ error: blocked });
 
       // La liquidación final de un egreso cobra los préstamos al confirmar (services/finalPayrollService.js).
       if (await findTerminationOfEntry(entry.id)) {
@@ -1545,6 +1549,8 @@ module.exports = {
       const entry = await db.PayrollEntry.findByPk(req.params.id);
       if (!entry) return res.status(404).json({ error: "Liquidación no encontrada." });
       if (entry.status !== "confirmed") return res.status(400).json({ error: "La liquidación debe estar confirmada para poder pagarse." });
+      const blocked = sacPaymentBlockedReason(await db.PayPeriod.findByPk(entry.pay_period_id));
+      if (blocked) return res.status(400).json({ error: blocked });
 
       await entry.update({ status: "paid", paid_at: new Date() });
       // Pagar la liquidación final corta el acceso al portal y, sin deuda, cierra el egreso.

@@ -5,8 +5,8 @@ const { round2 } = require("../helpers/payrollCalculations");
 const { recalculateEntryLoanDeduction } = require("../services/loanCarryover");
 const { getUsdRateConfig } = require("../helpers/systemSettings");
 const { rateDateForPeriod, fetchUsdRateForDate, fetchCurrentUsdRate } = require("../services/exchangeRateService");
-const { ensureSacPeriod } = require("../services/sacService");
-const { semesterOfMonth } = require("../helpers/sacCalculations");
+const { ensureSacPeriod, todayArgentina, sacPaymentBlockedReason } = require("../services/sacService");
+const { semesterOfMonth, semesterBounds } = require("../helpers/sacCalculations");
 
 // LoanPayments con exchange_rate no nulo son, por construcción, cuotas de préstamos en USD (ver
 // payrollController#generate) — tanto las automáticas de cuota fija como una eventual manual.
@@ -82,7 +82,7 @@ module.exports = {
     if (!month || !year || !type) {
       return res.status(400).json({ error: "Mes, año y tipo son obligatorios." });
     }
-    // El período SAC no se crea a mano: lo crea el sistema junto con la 2Q de junio/diciembre.
+    // El período SAC no se crea por acá: sale solo junto con las quincenas de junio/diciembre, o por POST /pay-periods/sac.
     if (!["first_half", "second_half"].includes(type)) {
       return res.status(400).json({ error: "Tipo de quincena inválido." });
     }
@@ -99,10 +99,10 @@ module.exports = {
 
       const period = await db.PayPeriod.create({ start_date, end_date, type, month, year });
 
-      // La 2Q de junio / diciembre trae consigo el aguinaldo del semestre (PLAN_SAC.md §5.1);
-      // idempotente: si ya existe no hace nada.
+      // Cualquiera de las dos quincenas de junio / diciembre trae consigo el aguinaldo del semestre,
+      // para poder estimarlo antes (PLAN_APERTURA_SAC.md §3.1); idempotente: si ya existe no hace nada.
       let sacPeriod = null;
-      if (type === "second_half" && (Number(month) === 6 || Number(month) === 12)) {
+      if (Number(month) === 6 || Number(month) === 12) {
         ({ period: sacPeriod } = await ensureSacPeriod(Number(year), semesterOfMonth(Number(month))));
       }
 
@@ -116,19 +116,18 @@ module.exports = {
     }
   },
 
-  // POST /pay-periods/sac — fallback para una 2Q de junio/diciembre creada antes de que el
-  // aguinaldo se generara solo. Exige que esa 2Q exista (el SAC no se crea suelto).
+  // POST /pay-periods/sac — apertura manual del aguinaldo de un semestre ya empezado, sin necesidad
+  // de que existan las quincenas de junio/diciembre (PLAN_APERTURA_SAC.md §3.2).
   createSac: async (req, res) => {
     const year = Number(req.body.year);
     const semester = Number(req.body.semester);
     if (!year || ![1, 2].includes(semester)) {
       return res.status(400).json({ error: "Año y semestre (1 o 2) son obligatorios." });
     }
+    if (semesterBounds(year, semester).start > todayArgentina()) {
+      return res.status(400).json({ error: "Ese semestre todavía no empezó." });
+    }
     try {
-      const secondHalf = await db.PayPeriod.findOne({ where: { year, month: semester === 1 ? 6 : 12, type: "second_half" } });
-      if (!secondHalf) {
-        return res.status(400).json({ error: "Primero hay que crear la 2Q de ese mes." });
-      }
       const { period, created } = await ensureSacPeriod(year, semester);
       if (!created) return res.status(400).json({ error: "Ya existe el aguinaldo de ese semestre." });
       return res.status(201).json({ data: period });
@@ -218,6 +217,11 @@ module.exports = {
       if (period.type === "final") {
         await t.rollback();
         return res.status(400).json({ error: "La liquidación final se confirma y se paga por empleado: no se cierra como una quincena." });
+      }
+      const blocked = sacPaymentBlockedReason(period);
+      if (blocked) {
+        await t.rollback();
+        return res.status(400).json({ error: blocked });
       }
 
       const usdLoanPayments = await findUsdLoanPaymentsOfPeriod(period.id, t);

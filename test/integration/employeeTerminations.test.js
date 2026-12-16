@@ -255,6 +255,59 @@ describe("PUT /employee-terminations/:id/confirm", () => {
   });
 });
 
+describe("confirmar con el aguinaldo en borrador", () => {
+  const sacDraft = async (employee, year, month) => {
+    const [period] = await db.PayPeriod.findOrCreate({
+      where: { type: "sac", year, month },
+      defaults: {
+        start_date: month === 6 ? `${year}-01-01` : `${year}-07-01`,
+        end_date: month === 6 ? `${year}-06-30` : `${year}-12-31`,
+      },
+    });
+    return db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status: "draft", gross_amount: 1000, net_amount: 1000 });
+  };
+
+  it("lo lista, no confirma sin discard_draft_entries y con la opción lo elimina", async () => {
+    const employee = await createEmployee();
+    const entry = await sacDraft(employee, 2026, 12);
+    const termination = await createDraft(employee);
+    const actor = await createActor({ permissions: ["employee_terminations_read", "employee_terminations_confirm", "payroll_write"] });
+
+    const detail = await as(actor).get(`/employee-terminations/${termination.id}`);
+    expect(detail.body.data.draft_entries_to_discard).toEqual([
+      expect.objectContaining({ entry_id: entry.id, period_type: "sac", period_label: "SAC 2do semestre 2026" }),
+    ]);
+
+    const blocked = await as(actor).put(`/employee-terminations/${termination.id}/confirm`);
+    expect(blocked.status).toBe(400);
+    expect(blocked.body.error).toMatch(/aguinaldo \(SAC 2do semestre 2026\)/);
+
+    const res = await as(actor).put(`/employee-terminations/${termination.id}/confirm`).send({ discard_draft_entries: true });
+    expect(res.status).toBe(200);
+    await expect(db.PayrollEntry.findByPk(entry.id)).resolves.toBeNull();
+  });
+
+  it("un aguinaldo anterior que la final no paga no se toca", async () => {
+    const employee = await createEmployee();
+    const entry = await sacDraft(employee, 2026, 6);
+    const termination = await createDraft(employee); // egreso en octubre
+
+    await confirmTermination(termination.id);
+    await expect(db.PayrollEntry.findByPk(entry.id)).resolves.not.toBeNull();
+  });
+
+  it("egreso en julio: también elimina el del 1er semestre, que la final paga como sin liquidar", async () => {
+    const employee = await createEmployee();
+    const entry = await sacDraft(employee, 2026, 6);
+    const termination = await createDraft(employee, { termination_date: "2026-07-10" });
+    const actor = await createActor({ permissions: ["employee_terminations_confirm", "payroll_write"] });
+
+    const res = await as(actor).put(`/employee-terminations/${termination.id}/confirm`).send({ discard_draft_entries: true });
+    expect(res.status).toBe(200);
+    await expect(db.PayrollEntry.findByPk(entry.id)).resolves.toBeNull();
+  });
+});
+
 describe("GET /employee-terminations/:id — draft_entries_to_discard", () => {
   it("lista el borrador bloqueante con su quincena y permite distinguir si se puede borrar desde Liquidaciones", async () => {
     const employee = await createEmployee();

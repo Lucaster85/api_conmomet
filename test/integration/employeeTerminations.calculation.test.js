@@ -367,3 +367,39 @@ describe("GET /employee-terminations/:id/calculation — permisos y solo lectura
     expect(res.status).toBe(404);
   });
 });
+
+describe("aguinaldo del semestre ya liquidado", () => {
+  const sacEntry = async (employee, amount, status) => {
+    const period = await db.PayPeriod.create({ start_date: "2026-07-01", end_date: "2026-12-31", type: "sac", month: 12, year: 2026 });
+    const entry = await db.PayrollEntry.create({ employee_id: employee.id, pay_period_id: period.id, status, gross_amount: amount, net_amount: amount });
+    await db.PayrollLine.create({ payroll_entry_id: entry.id, label: "SAC", quantity: 1, rate: amount, subtotal: amount, line_type: "sac" });
+  };
+  const setup = async (amount, status) => {
+    const employee = await createEmployee();
+    await paidMonth(employee, 2026, 7, 920000);
+    if (amount) await sacEntry(employee, amount, status);
+    return createTermination(employee, { type: "resignation", termination_date: "2026-10-20" });
+  };
+
+  it("lo descuenta del proporcional si está pagado", async () => {
+    const data = await calc(await setup(100000, "paid"));
+    const sac = item(data, "sac_proportional");
+    expect(sac.breakdown.liquidated).toBe(100000);
+    expect(sac.amount).toBeCloseTo(sac.breakdown.proportional - 100000, 2);
+  });
+
+  it("si se pagó más de lo que corresponde queda como descuento", async () => {
+    const data = await calc(await setup(900000, "confirmed"));
+    const sac = item(data, "sac_proportional");
+    expect(sac.amount).toBeLessThan(0);
+    expect(sac.label).toBe("SAC pagado de más");
+    expect(sac.amount).toBeCloseTo(sac.breakdown.proportional - 900000, 2);
+  });
+
+  it("un borrador no se descuenta", async () => {
+    const data = await calc(await setup(460000, "draft"));
+    const sac = item(data, "sac_proportional");
+    expect(sac.breakdown.liquidated).toBe(0);
+    expect(sac.amount).toBeGreaterThan(0);
+  });
+});
