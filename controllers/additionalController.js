@@ -9,6 +9,7 @@ const { sumConsumedHoursByType, buildHourBuckets, getExcludedItemTypeIds, sumCou
 const { generateAdditionalCode, buildRubroHoursBreakdown, replaceProjectHourBudgets } = require("../services/projectFactory");
 const { generateBudgetNumber, duplicateBudget } = require("../services/budgetFactory");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
+const { plainToRichText } = require("../helpers/richText");
 const {
   ADDITIONAL_STAGES, additionalStage,
   pickCurrentBudget, getCurrentAdditionalBudget, hasLiveBudget, syncAdditionalBudget,
@@ -355,7 +356,8 @@ module.exports = {
       await db.Budget.create({
         number: await generateBudgetNumber(transaction),
         title: trimmedName,
-        description: description || null,
+        // El proyecto guarda texto plano; el presupuesto, HTML (FLOWS.md §110).
+        description: plainToRichText(description),
         client_id: clientId,
         plant_id: plantId,
         currency: currency || "ARS",
@@ -729,7 +731,7 @@ module.exports = {
       // Título y descripción vienen del proyecto (la fuente actual), no del rechazado.
       const copy = await duplicateBudget(current, {
         title: project.name,
-        description: project.description,
+        description: plainToRichText(project.description),
         project_id: project.id,
       }, req.user, transaction);
       await copy.update({ plant_id: project.plant_id || null }, { transaction });

@@ -645,6 +645,8 @@ const billableInclude = [
     include: [{ model: db.Project, as: "parent", attributes: ["id", "code", "name"] }],
   },
   { model: db.QuoteRequest, as: "quoteRequest", attributes: ["id", "number", "client_quote_number", "title"] },
+  // Nombre del tipo de actualización propuesto, para cotejarlo con la OC (FLOWS.md §111).
+  { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
 ];
 
 function ivaInfo(rates) {
@@ -671,11 +673,11 @@ module.exports = {
 
       const summaries = await billing.computeBillingSummaries(budgets, { canSeeUnofficial: canSeeUnofficial(req.user) });
 
-      const orderSummaries = await billingDocs.purchaseOrderSummaries(budgets.map((b) => b.id));
+      const orderSummaries = await billingDocs.purchaseOrderSummaries(budgets.map((b) => b.id), { budgets });
       let rows = budgets.map((b) => ({
         ...budgetHeader(b),
         billing: summaries.get(b.id),
-        purchase_order: { ...(orderSummaries.get(b.id) || { active_count: 0, numbers: [], orders: [] }), not_required: !!b.purchase_order_not_required },
+        purchase_order: { ...(orderSummaries.get(b.id) || { active_count: 0, numbers: [], orders: [], terms_differ: false }), not_required: !!b.purchase_order_not_required },
       }));
       if (billing_status) rows = rows.filter((r) => r.billing.billing_status === billing_status);
       if (has_pending_payment === "true") rows = rows.filter((r) => r.billing.has_pending_payment);
@@ -743,7 +745,7 @@ module.exports = {
           has_reserved_records: !unofficial && allInvoices.some((inv) => inv.voucher_type === "sin_factura" && inv.status !== "cancelled"),
           iva: ivaInfo(await getInvoiceIvaRates()),
           purchase_order_not_required: !!budget.purchase_order_not_required,
-          ...(await billingDocs.loadBudgetBillingDocs(budget.id)),
+          ...(await billingDocs.loadBudgetBillingDocs(budget.id, budget)),
         },
       });
     } catch (error) {

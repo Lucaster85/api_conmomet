@@ -1,4 +1,5 @@
 const { Op } = require("sequelize");
+const { plainToRichText } = require("../helpers/richText");
 const db = require("../models");
 
 /**
@@ -58,7 +59,8 @@ async function syncAdditionalBudget(project, transaction) {
   if (!budget || budget.status !== "draft") return null;
   await budget.update({
     title: project.name,
-    description: project.description || null,
+    // El proyecto guarda texto plano; el presupuesto, HTML (FLOWS.md §110): se envuelve en párrafos.
+    description: plainToRichText(project.description),
     plant_id: project.plant_id || null,
   }, { transaction });
   return budget;

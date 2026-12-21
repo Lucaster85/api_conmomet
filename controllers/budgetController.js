@@ -6,6 +6,8 @@ const { uploadToR2, userHasPermission, computeTotalsByCurrency, notify } = requi
 const { applyPriceVisibility, peelAuditContext } = require("../helpers/budgetTotals");
 const { recordAudit } = require("../services/auditLogService");
 const { snapshotFields, diffFields, diffLines, isEmptyDiff } = require("../helpers/budgetAuditDiff");
+const { sanitizeRichText, richTextToPlain, plainToRichText } = require("../helpers/richText");
+const { resolveCommercialTerms } = require("../services/budgetCommercialTerms");
 const { describeLaborLine, describeMaterialLine } = require("../helpers/budgetAuditDescribe");
 const { writeStatusLog, resolveQuoteRequestParticipants } = require("../services/quoteRequestLogService");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
@@ -216,6 +218,8 @@ function normalizeClientBudgetNumber(raw) {
 
 const budgetDetailInclude = [
   { model: db.Client, as: "client", attributes: ["id", "razonSocial"] },
+  // Nombre del tipo de actualización propuesto (catálogo, FLOWS.md §109/§110).
+  { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
   { model: db.Plant, as: "plant", attributes: ["id", "name"] },
   { model: db.Project, as: "parentProject", attributes: ["id", "name", "code"] },
   { model: db.Project, as: "existingProject", attributes: ["id", "name", "code"] },
@@ -295,7 +299,10 @@ async function loadBillingStatuses(budgetInstances, user) {
 // El costo/margen es más sensible que el precio de venta — se gatea con material_costs_read,
 // un permiso aparte de budgets_read (ver FLOWS.md).
 async function withTotals(budgetInstance, user) {
-  const data = budgetInstance.toJSON();
+  const { adjustmentType, ...data } = budgetInstance.toJSON();
+  // Condiciones comerciales propuestas (FLOWS.md §110): DECIMAL llega como string y el nombre del tipo sale del catálogo.
+  data.advance_percent = data.advance_percent === null || data.advance_percent === undefined ? null : Number(data.advance_percent);
+  data.adjustment_type_name = adjustmentType ? adjustmentType.name : null;
   data.totals_by_currency = computeTotalsByCurrency(data, data.laborLines || [], data.materialItems || []);
   // En el orden de carga (la numeración del Detalle de mano de obra depende de él) y con las
   // horas cotizadas de cada línea (un rubro por días vale 9 hs por día).
@@ -476,6 +483,10 @@ module.exports = {
 
     const transaction = await db.sequelize.transaction();
     try {
+      // Descripción con formato (HTML saneado) y condiciones comerciales propuestas (anticipo y actualización): FLOWS.md §110.
+      const cleanDescription = sanitizeRichText(description);
+      const commercialTerms = await resolveCommercialTerms(req.body, { transaction });
+
       let quoteRequest = null;
       if (quote_request_id) {
         quoteRequest = await db.QuoteRequest.findByPk(quote_request_id, { transaction });
@@ -521,7 +532,8 @@ module.exports = {
         // caso (ver generateProject, que rechaza budgets con project_id ya seteado).
         project_id: linkage.existing_project_id || null,
         existing_project_id: linkage.existing_project_id,
-        description: description || null,
+        description: cleanDescription,
+        ...commercialTerms,
         start_date: start_date || null,
         end_date: end_date || null,
         validity_days: validity_days !== undefined && validity_days !== null ? validity_days : 15,
@@ -692,8 +704,19 @@ module.exports = {
       const HEADER_AUDIT_FIELDS = [
         "title", "client_id", "plant_id", "currency", "parent_project_id", "existing_project_id",
         "description", "start_date", "end_date", "validity_days", "notes", "work_order_number",
+        "advance_percent", "allows_adjustment", "adjustment_type", "adjustment_notes",
       ];
-      const beforeFields = snapshotFields(budget, HEADER_AUDIT_FIELDS);
+      // El historial compara y muestra la descripción como texto plano (no HTML): un cambio solo de formato no es un cambio de texto (FLOWS.md §110).
+      const auditSnapshot = (b) => {
+        const snap = snapshotFields(b, HEADER_AUDIT_FIELDS);
+        snap.description = richTextToPlain(snap.description) || null;
+        // DECIMAL llega de la base como "40.00" y recién asignado como 40: se compara como número.
+        snap.advance_percent = snap.advance_percent === null ? null : Number(snap.advance_percent);
+        return snap;
+      };
+      const beforeFields = auditSnapshot(budget);
+      const cleanDescription = description !== undefined ? sanitizeRichText(description) : undefined;
+      const commercialTerms = await resolveCommercialTerms(req.body, { current: budget, transaction });
 
       const linkageChanged = parent_project_id !== undefined || existing_project_id !== undefined;
       let linkage = {
@@ -734,7 +757,8 @@ module.exports = {
         parent_project_id: linkage.parent_project_id,
         existing_project_id: linkage.existing_project_id,
         ...projectIdUpdate,
-        description: description !== undefined ? description : budget.description,
+        description: cleanDescription !== undefined ? cleanDescription : budget.description,
+        ...commercialTerms,
         start_date: start_date !== undefined ? (start_date || null) : budget.start_date,
         end_date: end_date !== undefined ? (end_date || null) : budget.end_date,
         validity_days: validity_days !== undefined ? validity_days : budget.validity_days,
@@ -747,7 +771,7 @@ module.exports = {
 
       // Sincronización inversa con el adicional: título → nombre, descripción → descripción.
       if (additionalProject) {
-        await additionalProject.update({ name: budget.title, description: budget.description || null }, { transaction });
+        await additionalProject.update({ name: budget.title, description: richTextToPlain(budget.description) || null }, { transaction });
       }
 
       const canSeePrices = userHasPermission(req.user, "budget_prices_read");
@@ -802,7 +826,7 @@ module.exports = {
       }
 
       // Historial de cambios (ver FLOWS.md §35, Etapa 3) — una fila por sección, no por línea.
-      const fieldChanges = diffFields(beforeFields, snapshotFields(budget, HEADER_AUDIT_FIELDS), HEADER_AUDIT_FIELDS);
+      const fieldChanges = diffFields(beforeFields, auditSnapshot(budget), HEADER_AUDIT_FIELDS);
       if (fieldChanges.length > 0) {
         await recordAudit({
           entityType: "Budget",
@@ -1325,7 +1349,7 @@ module.exports = {
         original,
         additionalProject
           // Título y descripción vienen del adicional (la fuente actual), no del rechazado.
-          ? { title: additionalProject.name, description: additionalProject.description, project_id: additionalProject.id }
+          ? { title: additionalProject.name, description: plainToRichText(additionalProject.description), project_id: additionalProject.id }
           : { quoteRequest },
         req.user,
         transaction

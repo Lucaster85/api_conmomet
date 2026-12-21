@@ -23,6 +23,8 @@ module.exports = () => {
     currency: { type: DataTypes.ENUM("ARS", "USD"), allowNull: false },
     amount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     payment_terms: { type: DataTypes.TEXT, allowNull: true },
+    // Anticipo que fija la OC (% del total). NULL = la OC no lo dice, 0 = sin anticipo. Se coteja con Budgets.advance_percent (FLOWS.md §111).
+    advance_percent: { type: DataTypes.DECIMAL(5, 2), allowNull: true },
     allows_adjustment: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
     // Clave de AdjustmentTypes (catálogo configurable, FLOWS.md §109); la FK la crea la migración.
     adjustment_type: { type: DataTypes.STRING(40), allowNull: false, defaultValue: "ipc_indec" },

@@ -6,6 +6,7 @@ module.exports = () => {
   class Budget extends Model {
     static associate(models) {
       Budget.belongsTo(models.Client, { foreignKey: "client_id", as: "client" });
+      Budget.belongsTo(models.AdjustmentType, { foreignKey: "adjustment_type", targetKey: "key", as: "adjustmentType", constraints: false });
       Budget.hasMany(models.BudgetAttachment, { foreignKey: "budget_id", as: "attachments" });
       Budget.belongsTo(models.Plant, { foreignKey: "plant_id", as: "plant" });
       Budget.belongsTo(models.Project, { foreignKey: "project_id", as: "project" });
@@ -69,6 +70,26 @@ module.exports = () => {
     },
     description: {
       type: DataTypes.TEXT,
+      comment: "HTML saneado (helpers/richText.js) con el formato del editor. Un texto que no empieza con una etiqueta es texto plano de antes de que existiera el editor.",
+    },
+    advance_percent: {
+      type: DataTypes.DECIMAL(5, 2),
+      allowNull: true,
+      comment: "Anticipo propuesto (% del total). NULL = no definido, 0 = sin anticipo. No es definitivo: lo fija la OC del cliente (FLOWS.md §110).",
+    },
+    allows_adjustment: {
+      type: DataTypes.BOOLEAN,
+      allowNull: true,
+      comment: "Actualización de precios propuesta. NULL = no definido, false = sin actualización, true = con actualización (adjustment_type obligatorio).",
+    },
+    adjustment_type: {
+      type: DataTypes.STRING(40),
+      allowNull: true,
+      comment: "Clave de AdjustmentTypes (catálogo configurable). La FK la crea la migración.",
+    },
+    adjustment_notes: {
+      type: DataTypes.TEXT,
+      allowNull: true,
     },
     start_date: {
       type: DataTypes.DATEONLY,

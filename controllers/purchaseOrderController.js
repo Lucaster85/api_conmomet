@@ -77,6 +77,14 @@ async function parseOrder(body, budget, { currentType = null } = {}) {
     amount = Math.round(amount * 100) / 100;
   }
 
+  // Anticipo que fija la OC (FLOWS.md §111): vacío = la OC no lo dice, 0 = sin anticipo. Se coteja contra el del presupuesto.
+  let advancePercent = emptyToNull(body.advance_percent);
+  if (advancePercent !== null) {
+    advancePercent = Number(typeof advancePercent === "string" ? advancePercent.replace(",", ".") : advancePercent);
+    if (!Number.isFinite(advancePercent) || advancePercent < 0 || advancePercent > 100) throw fail("El anticipo tiene que ser un porcentaje entre 0 y 100.");
+    advancePercent = Math.round(advancePercent * 100) / 100;
+  }
+
   const allowsAdjustment = toBool(body.allows_adjustment) === true;
   // El tipo sale del catálogo (AdjustmentTypes, FLOWS.md §109): tiene que existir y estar activo, salvo el que la OC ya tenía.
   const adjustmentType = (await adjustmentTypes.assertUsable(emptyToNull(body.adjustment_type) || adjustmentTypes.DEFAULT_KEY, { allowKeys: currentType ? [currentType] : [] })).key;
@@ -104,6 +112,7 @@ async function parseOrder(body, budget, { currentType = null } = {}) {
       currency,
       amount,
       payment_terms: text(body.payment_terms, 5000),
+      advance_percent: advancePercent,
       allows_adjustment: allowsAdjustment,
       adjustment_type: adjustmentType,
       // Las notas del ajuste solo tienen sentido si la OC lo admite.
@@ -133,7 +142,11 @@ const liveLinesOf = (orderId, transaction) =>
 async function auditOrder(order, action, userId, transaction, context = {}) {
   await recordAudit({
     entityType: "ClientPurchaseOrder", entityId: order.id, action, amount: order.amount === null ? undefined : Number(order.amount),
-    context: { number: order.number, budget_id: order.budget_id, currency: order.currency, status: order.status, ...context }, userId,
+    context: {
+      number: order.number, budget_id: order.budget_id, currency: order.currency, status: order.status,
+      advance_percent: order.advance_percent === null || order.advance_percent === undefined ? null : Number(order.advance_percent),
+      allows_adjustment: !!order.allows_adjustment, adjustment_type: order.adjustment_type, ...context,
+    }, userId,
   }, transaction);
 }
 
