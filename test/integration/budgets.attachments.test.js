@@ -147,3 +147,45 @@ describe("GET /budgets con adjuntos", () => {
     expect(hidden.body.data.attachments).toBeUndefined();
   });
 });
+
+describe("GET /invoices/billables/:budgetId — archivos del presupuesto desde Facturación (FLOWS.md §113)", () => {
+  const BILLING = ["invoices_read"];
+
+  async function approvedWithFile() {
+    const owner = await editor();
+    const budget = await budgetIn(owner, "approved");
+    await upload(owner, budget.id, [["presupuesto.docx", DOCX], ["planilla.xlsx", XLSX]]);
+    return budget;
+  }
+
+  it("con budget_prices_read trae los archivos para abrirlos desde el detalle de facturación", async () => {
+    const budget = await approvedWithFile();
+    const billing = await createActor({ permissions: [...BILLING, "budget_prices_read"] });
+
+    const res = await as(billing).get(`/invoices/billables/${budget.id}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.budget_attachments.map((a) => a.file_name)).toEqual(["presupuesto.docx", "planilla.xlsx"]);
+    expect(res.body.data.budget_attachments[0]).toMatchObject({ file_url: expect.stringContaining("https://files.test/"), uploader: expect.objectContaining({ id: expect.any(Number) }) });
+  });
+
+  it("sin budget_prices_read no se envían (son el presupuesto completo, con precios)", async () => {
+    const budget = await approvedWithFile();
+    const billing = await createActor({ permissions: BILLING });
+
+    const res = await as(billing).get(`/invoices/billables/${budget.id}`);
+
+    expect(res.status).toBe(200);
+    expect(res.body.data.budget_attachments).toBeUndefined();
+  });
+
+  it("un presupuesto sin archivos devuelve una lista vacía", async () => {
+    const owner = await editor();
+    const budget = await budgetIn(owner, "approved");
+    const billing = await createActor({ permissions: [...BILLING, "budget_prices_read"] });
+
+    const res = await as(billing).get(`/invoices/billables/${budget.id}`);
+
+    expect(res.body.data.budget_attachments).toEqual([]);
+  });
+});

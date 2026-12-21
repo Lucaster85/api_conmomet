@@ -60,7 +60,10 @@ function lineDescription(line, budget, ctx = {}) {
     return ctx.associatedLabel ? `${credited} s/ ${ctx.associatedLabel}` : credited;
   }
   if (ctx.kind === "debit_note") return ctx.associatedLabel ? `Nota de débito s/ ${ctx.associatedLabel}` : "Nota de débito";
-  const pct = line.percent != null ? `Se factura el ${Number(line.percent).toLocaleString("es-AR", { maximumFractionDigits: 4 })}% de ${concept}` : `Se factura ${concept}`;
+  // Una línea de "Facturar un % del total del presupuesto" (FLOWS.md §112) cita ese %, no el de su concepto: "Se factura el 50% del total del presupuesto — materiales".
+  const pct = line.total_percent != null
+    ? `Se factura el ${Number(line.total_percent).toLocaleString("es-AR", { maximumFractionDigits: 4 })}% del total del presupuesto — ${concept}`
+    : line.percent != null ? `Se factura el ${Number(line.percent).toLocaleString("es-AR", { maximumFractionDigits: 4 })}% de ${concept}` : `Se factura ${concept}`;
   // Cada línea lleva su presupuesto y su OC (una factura puede cobrar varios): sale el de la línea; el de la cabecera es el respaldo.
   const own = line.budget || budget;
   // Se nombra por el N° del presupuesto del CLIENTE (el de sus OC); si no lo tiene, "Sin N° de pres. cliente" (FLOWS.md §79).

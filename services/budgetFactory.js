@@ -57,6 +57,11 @@ async function duplicateBudget(original, overrides, user, transaction) {
     project_id: project_id || null,
     existing_project_id: null,
     description: description !== undefined ? description : original.description,
+    // Condiciones comerciales propuestas (FLOWS.md §110): se copian con el resto.
+    advance_percent: original.advance_percent,
+    allows_adjustment: original.allows_adjustment,
+    adjustment_type: original.adjustment_type,
+    adjustment_notes: original.adjustment_notes,
     start_date: original.start_date,
     end_date: original.end_date,
     validity_days: original.validity_days,

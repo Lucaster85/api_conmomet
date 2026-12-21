@@ -74,4 +74,44 @@ function scopeInvoices(invoices, predicate) {
   return scoped;
 }
 
-module.exports = { CONCEPTS, CURRENCIES, TOLERANCE, round2, round4, num, sumBilled, scopeInvoices };
+/**
+ * "Facturar un % del total del presupuesto" (PLAN_ANTICIPO_ACTUALIZACION.md etapa 4, FLOWS.md §112). Reparte lo pedido PRIMERO en materiales y después en mano de obra.
+ * Función pura; el front tiene su espejo en utils/billing.ts.
+ *
+ * - `total`: lo que vale el presupuesto en la moneda (base neta con bonificación de materiales + mano de obra). El % es sobre el TOTAL, no sobre el saldo.
+ * - `balances`: el saldo de cada concepto (el menor entre el del presupuesto y el de la OC, si la línea va contra una OC con monto).
+ * - Se pasa `percent` o `amount`; el otro se recalcula (el % a 4 decimales, el monto a 2).
+ * Materiales toma `min(monto, saldo de materiales)` y mano de obra el resto, de modo que las partes suman EXACTO el monto. Si el monto supera el saldo total, 400 con el máximo posible.
+ * @returns {{ total:number, percent:number, amount:number, parts:{ materials:number, labor:number } }}
+ */
+function splitTotalPercent({ total, balances, percent = null, amount = null }) {
+  const fail = (message) => Object.assign(new Error(message), { status: 400 });
+  const whole = round2(total);
+  if (!(whole > TOLERANCE)) throw fail("El presupuesto no tiene importe para facturar en esta moneda.");
+  const available = { materials: Math.max(num(balances && balances.materials), 0), labor: Math.max(num(balances && balances.labor), 0) };
+
+  let wanted;
+  let pct;
+  if (num(amount) > 0) {
+    wanted = round2(amount);
+    pct = round4((wanted / whole) * 100);
+  } else if (num(percent) > 0) {
+    pct = round4(percent);
+    wanted = round2((whole * pct) / 100);
+  } else {
+    throw fail("Indicá el porcentaje o el monto a facturar.");
+  }
+  if (!(wanted > 0)) throw fail("El monto a facturar es demasiado chico.");
+
+  const left = round2(available.materials + available.labor);
+  if (wanted > left + TOLERANCE) {
+    const max = round4((left / whole) * 100).toLocaleString("es-AR", { maximumFractionDigits: 4 });
+    throw fail(`El % pedido supera el saldo del presupuesto (máximo ${max}%).`);
+  }
+
+  const materials = round2(Math.min(wanted, available.materials));
+  const labor = round2(Math.min(wanted - materials, available.labor));
+  return { total: whole, percent: pct, amount: round2(materials + labor), parts: { materials, labor } };
+}
+
+module.exports = { CONCEPTS, CURRENCIES, TOLERANCE, round2, round4, num, sumBilled, scopeInvoices, splitTotalPercent };

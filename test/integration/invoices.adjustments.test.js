@@ -197,6 +197,81 @@ describe("OC y ajuste", () => {
   });
 });
 
+describe("tipos de actualización del catálogo (FLOWS.md §109)", () => {
+  const newType = (name = "Dólar") =>
+    createActor({ permissions: ["system_settings_update"] }).then(async (admin) => ({ admin, type: (await as(admin).post("/adjustment-types").send({ name }).then((r) => r.body.data)) }));
+  const deactivate = ({ admin, type }) => as(admin).put(`/adjustment-types/${type.id}`).send({ active: false });
+
+  it("un ajuste con un tipo agregado en Configuración General: lo guarda, devuelve su nombre y lo usa en la descripción", async () => {
+    const ctx = await setup();
+    const { type } = await newType();
+    const original = await authorized(ctx, [{ concept: "labor", percent: 100 }]);
+    const res = await adjust(ctx, original, [{ adjusts_line_id: original.lines[0].id, percent: 10, adjustment_type: type.key }], { adjustment_period: "Octubre 2026" });
+    expect(res.status).toBe(201);
+    expect(res.body.data.lines[0]).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+    expect(res.body.data.lines[0].description).toMatch(/^Ajuste Dólar \(Octubre 2026\) s\/ Factura A/);
+  });
+
+  it("'Otro' se escribe 'índice' en la descripción y los de sistema devuelven su nombre", async () => {
+    const ctx = await setup();
+    const original = await authorized(ctx, [{ concept: "labor", percent: 100 }]);
+    const res = await adjust(ctx, original, [{ adjusts_line_id: original.lines[0].id, percent: 10, adjustment_type: "other" }]);
+    expect(res.body.data.lines[0]).toMatchObject({ adjustment_type: "other", adjustment_type_name: "Otro" });
+    expect(res.body.data.lines[0].description).toMatch(/^Ajuste índice s\/ Factura A/);
+  });
+
+  it("un tipo inexistente da 400", async () => {
+    const ctx = await setup();
+    const original = await authorized(ctx, [{ concept: "labor", percent: 100 }]);
+    const res = await adjust(ctx, original, [{ adjusts_line_id: original.lines[0].id, percent: 10, adjustment_type: "inventado" }]);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/tipo de ajuste/);
+  });
+
+  it("un tipo desactivado da 400 en un ajuste nuevo", async () => {
+    const ctx = await setup();
+    const made = await newType();
+    await deactivate(made);
+    const original = await authorized(ctx, [{ concept: "labor", percent: 100 }]);
+    const res = await adjust(ctx, original, [{ adjusts_line_id: original.lines[0].id, percent: 10, adjustment_type: made.type.key }]);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/desactivado/);
+  });
+
+  it("al editar el borrador conserva el tipo que ya tenía aunque se desactive después", async () => {
+    const ctx = await setup();
+    const made = await newType();
+    const original = await authorized(ctx, [{ concept: "labor", percent: 100 }]);
+    const lineId = original.lines[0].id;
+    const draft = (await adjust(ctx, original, [{ adjusts_line_id: lineId, percent: 10, adjustment_type: made.type.key }])).body.data;
+    await deactivate(made);
+
+    const edited = await as(ctx.actor).put(`/invoices/${draft.id}`).send({
+      issue_date: TODAY, lines: [{ adjusts_line_id: lineId, percent: 12, adjustment_type: made.type.key }],
+    });
+    expect(edited.status).toBe(200);
+    expect(edited.body.data.lines[0]).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar", adjustment_percent: 12 });
+  });
+
+  it("sin tipo en la línea usa el de la OC, aunque la OC lo tenga desactivado", async () => {
+    const ctx = await setup();
+    const made = await newType();
+    const oc = await order(ctx, { allows_adjustment: true, adjustment_type: made.type.key });
+    const original = await authorized(ctx, [{ concept: "labor", percent: 50, purchase_order_id: oc.id }]);
+    await deactivate(made);
+    const res = await adjust(ctx, original);
+    expect(res.status).toBe(201);
+    expect(res.body.data.lines[0]).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+  });
+
+  it("el detalle de la factura trae el nombre del tipo de la OC de cada línea", async () => {
+    const ctx = await setup();
+    const oc = await order(ctx, { allows_adjustment: true, adjustment_type: "uocra" });
+    const original = await authorized(ctx, [{ concept: "labor", percent: 50, purchase_order_id: oc.id }]);
+    expect(original.lines[0].purchaseOrder).toMatchObject({ adjustment_type: "uocra", adjustment_type_name: "UOCRA" });
+  });
+});
+
 describe("un solo ajuste vigente por factura", () => {
   it("un segundo ajuste se rechaza mientras el primero esté vigente, y se permite si se descarta", async () => {
     const ctx = await setup();

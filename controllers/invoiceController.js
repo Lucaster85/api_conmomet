@@ -88,7 +88,11 @@ const invoiceInclude = [
     model: db.InvoiceLine, as: "lines",
     include: [
       { model: db.Budget, as: "budget", attributes: ["id", "number", "title", "client_budget_number"] },
-      { model: db.ClientPurchaseOrder, as: "purchaseOrder", attributes: ["id", "number", "allows_adjustment", "adjustment_type", "adjustment_notes"] },
+      {
+        model: db.ClientPurchaseOrder, as: "purchaseOrder", attributes: ["id", "number", "allows_adjustment", "adjustment_type", "adjustment_notes"],
+        include: [{ model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] }],
+      },
+      { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
       { model: db.Oca, as: "oca", attributes: ["id", "number", "type"] },
       { model: db.BudgetProgressEntry, as: "progressEntry", attributes: ["id", "percent", "date", "source", "certificate_number", "status"] },
     ],
@@ -204,6 +208,8 @@ async function withAdjustments(serialized) {
   return serialized;
 }
 
+const withTypeName = ({ adjustmentType, ...order }) => ({ ...order, adjustment_type_name: adjustmentType ? adjustmentType.name : null });
+
 function serializeInvoice(invoice) {
   // El resumen del comprobante de ARCA (fce_arca_snapshot) es para diagnóstico: no sale en los listados, solo en el detalle y para quien puede emitir.
   const { fce_arca_snapshot: _snapshot, ...data } = typeof invoice.toJSON === "function" ? invoice.toJSON() : invoice;
@@ -224,9 +230,13 @@ function serializeInvoice(invoice) {
     iva_rate: toNum(data.iva_rate),
     iva_amount: toNum(data.iva_amount),
     total_amount: toNum(data.total_amount),
-    lines: (data.lines || []).map((l) => ({
+    lines: (data.lines || []).map(({ adjustmentType, ...l }) => ({
       ...l,
+      // Nombre del tipo de actualización del catálogo (FLOWS.md §109): el de la línea de ajuste y el de la OC.
+      adjustment_type_name: adjustmentType ? adjustmentType.name : null,
+      purchaseOrder: l.purchaseOrder ? withTypeName(l.purchaseOrder) : l.purchaseOrder,
       percent: toNum(l.percent),
+      total_percent: toNum(l.total_percent),
       net_amount: toNum(l.net_amount),
       progressEntry: l.progressEntry ? { ...l.progressEntry, percent: toNum(l.progressEntry.percent) } : l.progressEntry,
       adjustment_percent: toNum(l.adjustment_percent),
@@ -636,6 +646,8 @@ const billableInclude = [
     include: [{ model: db.Project, as: "parent", attributes: ["id", "code", "name"] }],
   },
   { model: db.QuoteRequest, as: "quoteRequest", attributes: ["id", "number", "client_quote_number", "title"] },
+  // Nombre del tipo de actualización propuesto, para cotejarlo con la OC (FLOWS.md §111).
+  { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
 ];
 
 function ivaInfo(rates) {
@@ -662,11 +674,11 @@ module.exports = {
 
       const summaries = await billing.computeBillingSummaries(budgets, { canSeeUnofficial: canSeeUnofficial(req.user) });
 
-      const orderSummaries = await billingDocs.purchaseOrderSummaries(budgets.map((b) => b.id));
+      const orderSummaries = await billingDocs.purchaseOrderSummaries(budgets.map((b) => b.id), { budgets });
       let rows = budgets.map((b) => ({
         ...budgetHeader(b),
         billing: summaries.get(b.id),
-        purchase_order: { ...(orderSummaries.get(b.id) || { active_count: 0, numbers: [], orders: [] }), not_required: !!b.purchase_order_not_required },
+        purchase_order: { ...(orderSummaries.get(b.id) || { active_count: 0, numbers: [], orders: [], terms_differ: false }), not_required: !!b.purchase_order_not_required },
       }));
       if (billing_status) rows = rows.filter((r) => r.billing.billing_status === billing_status);
       if (has_pending_payment === "true") rows = rows.filter((r) => r.billing.has_pending_payment);
@@ -725,16 +737,35 @@ module.exports = {
       await withCredits(visible);
       await withAdjustments(visible);
 
+      // Archivos del presupuesto (el documento armado por fuera, FLOWS.md §97), para abrirlos desde acá sin pasar por la vista previa. Son el presupuesto completo, con precios:
+      // sin budget_prices_read no se envían (mismo criterio que en Presupuestos).
+      const budgetAttachments = userHasPermission(req.user, "budget_prices_read")
+        ? await db.BudgetAttachment.findAll({
+          where: { budget_id: budget.id },
+          attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+          include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+          order: [["id", "ASC"]],
+        })
+        : undefined;
+
       return res.status(200).json({
         data: {
           budget: budgetHeader(budget),
+          budget_attachments: budgetAttachments,
+          // Documentos firmados por el cliente (FLOWS.md §114): es la aprobación en la que se apoya la facturación, los ve quien ve Facturación.
+          approval_files: await db.BudgetApprovalFile.findAll({
+            where: { budget_id: budget.id },
+            attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+            include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+            order: [["id", "ASC"]],
+          }),
           billing: summary,
           hour_buckets: data.hours ? data.hours.hour_buckets : [],
           invoices: visible,
           has_reserved_records: !unofficial && allInvoices.some((inv) => inv.voucher_type === "sin_factura" && inv.status !== "cancelled"),
           iva: ivaInfo(await getInvoiceIvaRates()),
           purchase_order_not_required: !!budget.purchase_order_not_required,
-          ...(await billingDocs.loadBudgetBillingDocs(budget.id)),
+          ...(await billingDocs.loadBudgetBillingDocs(budget.id, budget)),
         },
       });
     } catch (error) {

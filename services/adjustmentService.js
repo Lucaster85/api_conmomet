@@ -19,6 +19,7 @@ const noteService = require("./creditNoteService");
 const fe = require("./arca/feRequest");
 const { IVA_ID } = require("./arca/codes");
 const { clientBudgetReference } = require("../helpers/budgetClientReference");
+const adjustmentTypes = require("./adjustmentTypeService");
 
 const { round2, TOLERANCE } = billing;
 const round4 = (n) => Math.round((Number(n) + Number.EPSILON) * 10000) / 10000;
@@ -37,8 +38,8 @@ const toIntOrNull = (v) => {
   return Number.isInteger(n) ? n : NaN;
 };
 
-const TYPES = ["ipc_indec", "uocra", "other"];
-const TYPE_LABELS = { ipc_indec: "IPC INDEC", uocra: "UOCRA", other: "índice" };
+// El tipo sale del catálogo AdjustmentTypes (FLOWS.md §109). En la descripción por defecto, "Otro" se escribe "índice" ("Ajuste índice s/ …"); el resto, con su nombre.
+const typeLabel = (type) => (type.key === "other" ? "índice" : type.name);
 const ADJUSTABLE = ["materials", "labor"];
 const MAX_PERCENT = 1000;
 const MAX_LINES = 50;
@@ -106,8 +107,14 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
   const period = emptyToNull(body.adjustment_period) === null ? null : String(body.adjustment_period).trim().slice(0, 60);
   const originalLabel = fe.voucherLabel(original.cbte_tipo, original.pos_number, original.number || 0);
 
+  // Los tipos que la factura de ajuste ya tenía (al editarla) se pueden conservar aunque se hayan desactivado después.
+  const keptKeys = existing
+    ? (await db.InvoiceLine.findAll({ where: { invoice_id: existing.id }, attributes: ["adjustment_type"], transaction })).map((l) => l.adjustment_type).filter(Boolean)
+    : [];
+
   const seen = new Set();
-  const lines = body.lines.map((raw) => {
+  const lines = [];
+  for (const raw of body.lines) {
     const lineId = toIntOrNull(raw.adjusts_line_id);
     const origLine = lineId ? originalLines.get(lineId) : null;
     if (!origLine) throw fail("Una de las líneas a ajustar no pertenece a la factura original.");
@@ -118,8 +125,13 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
     const order = origLine.purchase_order_id ? orderById.get(origLine.purchase_order_id) : null;
     if (order && !order.allows_adjustment) throw fail(`La OC ${order.number} no admite ajuste de precios.`);
 
-    const type = emptyToNull(raw.adjustment_type) || (order && order.adjustment_type) || "ipc_indec";
-    if (!TYPES.includes(type)) throw fail("El tipo de ajuste no es válido.");
+    // Tipo explícito: del catálogo y activo (o uno de los que la factura ya tenía). Sin tipo: el de la OC, aunque se haya desactivado después (es el que
+    // el cliente pactó), o IPC INDEC.
+    const explicitType = emptyToNull(raw.adjustment_type);
+    const typeRow = await adjustmentTypes.assertUsable(explicitType || (order && order.adjustment_type) || adjustmentTypes.DEFAULT_KEY, {
+      allowKeys: explicitType ? keptKeys : [order && order.adjustment_type, adjustmentTypes.DEFAULT_KEY].filter(Boolean),
+    });
+    const type = typeRow.key;
 
     const base = round2(num(origLine.net_amount) - (credited.get(lineId) || 0));
     if (base <= TOLERANCE) throw fail("Esa línea ya está acreditada por completo: no hay nada para ajustar.");
@@ -134,7 +146,7 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
     if (percent > MAX_PERCENT) throw fail(`El ajuste no puede superar el ${MAX_PERCENT}% de la línea.`);
 
     const budget = origLine.budget_id ? budgetById.get(origLine.budget_id) : null;
-    const typed = TYPE_LABELS[type];
+    const typed = typeLabel(typeRow);
     const defaultDescription = [
       `Ajuste ${typed}${period ? ` (${period})` : ""} s/ ${originalLabel}`,
       order ? `OC ${order.number}` : null,
@@ -142,7 +154,7 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
     ].filter(Boolean).join(" – ");
     const description = raw.description && String(raw.description).trim() ? String(raw.description).trim() : defaultDescription;
 
-    return {
+    lines.push({
       concept: "adjustment",
       description: description.slice(0, 255),
       percent,
@@ -153,8 +165,8 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
       adjustment_type: type,
       adjustment_percent: percent,
       adjustment_base_amount: base,
-    };
-  });
+    });
+  }
 
   const totals = billing.computeInvoiceTotals(lines, ivaRate);
   const isUsd = original.currency === "USD";
@@ -203,4 +215,4 @@ async function resolveAdjustmentDraft({ body, existing = null, transaction }) {
   };
 }
 
-module.exports = { resolveAdjustmentDraft, liveAdjustmentOf, TYPE_LABELS };
+module.exports = { resolveAdjustmentDraft, liveAdjustmentOf };
