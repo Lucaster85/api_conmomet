@@ -126,6 +126,72 @@ describe("PUT /invoices/purchase-orders/:id", () => {
     expect(res.status).toBe(409);
   });
 
+  describe("tipo de actualización del catálogo (FLOWS.md §109)", () => {
+    const newType = (actor, name = "Dólar") => as(actor).post("/adjustment-types").send({ name }).then((r) => r.body.data);
+
+    it("acepta un tipo agregado en Configuración General y devuelve su nombre", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key });
+      expect(res.status).toBe(201);
+      expect(res.body.data).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+      const detail = (await as(actor).get(`/invoices/billables/${budget.id}`)).body.data;
+      expect(detail.purchase_orders[0]).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+    });
+
+    it("sin tipo usa IPC INDEC y devuelve su nombre", async () => {
+      const { actor, budget } = await setup();
+      const res = await createOrder(actor, budget.id);
+      expect(res.body.data).toMatchObject({ adjustment_type: "ipc_indec", adjustment_type_name: "IPC INDEC" });
+    });
+
+    it("rechaza con 400 un tipo que no existe", async () => {
+      const { actor, budget } = await setup();
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: "inventado" });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/tipo de ajuste/);
+    });
+
+    it("rechaza con 400 un tipo desactivado en una OC nueva", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/desactivado/);
+    });
+
+    it("al editar, conserva el tipo que ya tenía aunque se haya desactivado; no admite pasar a otro desactivado", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const euro = await newType(admin, "Euro");
+      const created = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key })).body.data;
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      await as(admin).put(`/adjustment-types/${euro.id}`).send({ active: false });
+
+      const kept = await as(actor).put(`/invoices/purchase-orders/${created.id}`).send(orderBody(budget.id, { allows_adjustment: true, adjustment_type: dolar.key, payment_terms: "45 días" }));
+      expect(kept.status).toBe(200);
+      expect(kept.body.data).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+
+      const moved = await as(actor).put(`/invoices/purchase-orders/${created.id}`).send(orderBody(budget.id, { allows_adjustment: true, adjustment_type: euro.key }));
+      expect(moved.status).toBe(400);
+    });
+
+    it("al reemplazar, también conserva el tipo desactivado que ya tenía", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const old = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key })).body.data;
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      const res = await as(actor).post(`/invoices/purchase-orders/${old.id}/replace`).send({ ...orderBody(budget.id, { allows_adjustment: true, adjustment_type: dolar.key }), reason: "Corrección" });
+      expect(res.status).toBe(201);
+      expect(res.body.data.adjustment_type).toBe("dolar");
+    });
+  });
+
   it("limpia las notas de ajuste si la OC deja de admitirlo", async () => {
     const { actor, budget } = await setup();
     const created = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: "uocra", adjustment_notes: "Cada 3 meses" })).body.data;

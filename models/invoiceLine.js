@@ -12,6 +12,7 @@ module.exports = () => {
       InvoiceLine.belongsTo(models.Invoice, { foreignKey: "invoice_id", as: "invoice" });
       InvoiceLine.belongsTo(models.Budget, { foreignKey: "budget_id", as: "budget" });
       InvoiceLine.belongsTo(models.ClientPurchaseOrder, { foreignKey: "purchase_order_id", as: "purchaseOrder" });
+      InvoiceLine.belongsTo(models.AdjustmentType, { foreignKey: "adjustment_type", targetKey: "key", as: "adjustmentType", constraints: false });
       InvoiceLine.belongsTo(models.Oca, { foreignKey: "oca_id", as: "oca" });
       InvoiceLine.belongsTo(models.BudgetProgressEntry, { foreignKey: "progress_entry_id", as: "progressEntry" });
     }
@@ -30,7 +31,7 @@ module.exports = () => {
     oca_id: { type: DataTypes.INTEGER, allowNull: true, references: { model: "Ocas", key: "id" } },
     // Solo en líneas de ajuste (etapa 8): la línea de la factura original que ajusta, el índice, el % aplicado y la base sobre la que se calculó.
     adjusts_line_id: { type: DataTypes.INTEGER, allowNull: true, references: { model: "InvoiceLines", key: "id" } },
-    adjustment_type: { type: DataTypes.ENUM("ipc_indec", "uocra", "other"), allowNull: true },
+    adjustment_type: { type: DataTypes.STRING(40), allowNull: true },
     adjustment_percent: { type: DataTypes.DECIMAL(7, 4), allowNull: true },
     adjustment_base_amount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     description: { type: DataTypes.STRING(255), allowNull: true },

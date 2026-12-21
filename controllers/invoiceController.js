@@ -88,7 +88,11 @@ const invoiceInclude = [
     model: db.InvoiceLine, as: "lines",
     include: [
       { model: db.Budget, as: "budget", attributes: ["id", "number", "title", "client_budget_number"] },
-      { model: db.ClientPurchaseOrder, as: "purchaseOrder", attributes: ["id", "number", "allows_adjustment", "adjustment_type", "adjustment_notes"] },
+      {
+        model: db.ClientPurchaseOrder, as: "purchaseOrder", attributes: ["id", "number", "allows_adjustment", "adjustment_type", "adjustment_notes"],
+        include: [{ model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] }],
+      },
+      { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
       { model: db.Oca, as: "oca", attributes: ["id", "number", "type"] },
       { model: db.BudgetProgressEntry, as: "progressEntry", attributes: ["id", "percent", "date", "source", "certificate_number", "status"] },
     ],
@@ -204,6 +208,8 @@ async function withAdjustments(serialized) {
   return serialized;
 }
 
+const withTypeName = ({ adjustmentType, ...order }) => ({ ...order, adjustment_type_name: adjustmentType ? adjustmentType.name : null });
+
 function serializeInvoice(invoice) {
   // El resumen del comprobante de ARCA (fce_arca_snapshot) es para diagnóstico: no sale en los listados, solo en el detalle y para quien puede emitir.
   const { fce_arca_snapshot: _snapshot, ...data } = typeof invoice.toJSON === "function" ? invoice.toJSON() : invoice;
@@ -224,8 +230,11 @@ function serializeInvoice(invoice) {
     iva_rate: toNum(data.iva_rate),
     iva_amount: toNum(data.iva_amount),
     total_amount: toNum(data.total_amount),
-    lines: (data.lines || []).map((l) => ({
+    lines: (data.lines || []).map(({ adjustmentType, ...l }) => ({
       ...l,
+      // Nombre del tipo de actualización del catálogo (FLOWS.md §109): el de la línea de ajuste y el de la OC.
+      adjustment_type_name: adjustmentType ? adjustmentType.name : null,
+      purchaseOrder: l.purchaseOrder ? withTypeName(l.purchaseOrder) : l.purchaseOrder,
       percent: toNum(l.percent),
       net_amount: toNum(l.net_amount),
       progressEntry: l.progressEntry ? { ...l.progressEntry, percent: toNum(l.progressEntry.percent) } : l.progressEntry,

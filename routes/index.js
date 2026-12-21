@@ -47,6 +47,7 @@ const categoriaController = require("../controllers/categoryController");
 const projectController = require("../controllers/projectController");
 const workDayLogController = require("../controllers/workDayLogController");
 const budgetItemTypeController = require("../controllers/budgetItemTypeController");
+const adjustmentTypeController = require("../controllers/adjustmentTypeController");
 const materialUnitController = require("../controllers/materialUnitController");
 const materialController = require("../controllers/materialController");
 const materialProviderController = require("../controllers/materialProviderController");
@@ -685,6 +686,13 @@ router.put("/system-settings", verifyToken, authPermission, systemSettingControl
 // authPermission derivaría `system_settings_read`/`_write`, que no existen.
 router.get("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.list);
 router.post("/system-settings/privacy-texts", verifyToken, requirePermission("system_settings_update"), consentTextController.create);
+
+/* TIPOS DE ACTUALIZACIÓN (FLOWS.md §109) — catálogo configurable (IPC INDEC, UOCRA, Otro y los que se agreguen). La lectura es para cualquier usuario
+   autenticado (la usan la OC, el diálogo de ajuste y los listados); el alta y la edición cuelgan del mismo permiso que el resto de Configuración General.
+   Sin DELETE: un tipo se desactiva. */
+router.get("/adjustment-types", verifyToken, adjustmentTypeController.list);
+router.post("/adjustment-types", verifyToken, requirePermission("system_settings_update"), adjustmentTypeController.create);
+router.put("/adjustment-types/:id", verifyToken, requirePermission("system_settings_update"), adjustmentTypeController.update);
 
 /* SITIO PÚBLICO (FLOWS.md §86 y §90) — contenido editable de la landing: textos de bloques, servicios, clientes y enlaces.
    Va bajo /system-settings/* y con requirePermission("system_settings_update") explícito, incluso en el GET (mismo

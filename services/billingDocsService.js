@@ -15,12 +15,15 @@ const orderInclude = [
   { model: db.ClientPurchaseOrderFile, as: "files", include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }] },
   { model: db.ClientPurchaseOrder, as: "replaces", attributes: ["id", "number"] },
   { model: db.User, as: "createdBy", attributes: ["id", "name", "lastname"] },
+  { model: db.AdjustmentType, as: "adjustmentType", attributes: ["key", "name"] },
 ];
 
 function serializePurchaseOrder(order, balance = null) {
-  const data = typeof order.toJSON === "function" ? order.toJSON() : order;
+  const { adjustmentType, ...data } = typeof order.toJSON === "function" ? order.toJSON() : order;
   return {
     ...data,
+    // Nombre del tipo de actualización del catálogo (FLOWS.md §109), para no depender de un mapa fijo en el front.
+    adjustment_type_name: adjustmentType ? adjustmentType.name : null,
     // Lo facturado contra la OC y su saldo (null si no tiene monto). Solo cuando quien llama lo calculó.
     billed: balance ? balance.billed : undefined,
     balance: balance ? balance.balance : undefined,

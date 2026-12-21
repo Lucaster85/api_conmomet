@@ -16,6 +16,9 @@
 //   proveedor explícito. Sin ella, esa función explota con "Corra las migraciones pendientes."
 // - BudgetItemTypes y MaterialUnits: catálogos base (rubros, unidades) que la migración
 //   original sembró como dato de referencia del deploy, no como fixture de test.
+// - AdjustmentTypes: los tres tipos de actualización de sistema (ipc_indec, uocra, other) los siembra la migración y las
+//   OC / líneas de ajuste los referencian por FK. Los tipos que un test cree (is_system = false) se borran al final de
+//   cada test, después de truncar (ver el afterEach).
 const db = require("../../models");
 
 const NEVER_TRUNCATE = new Set([
@@ -28,6 +31,7 @@ const NEVER_TRUNCATE = new Set([
   "Providers",
   "BudgetItemTypes",
   "MaterialUnits",
+  "AdjustmentTypes",
 ]);
 
 let cachedTables = null;
@@ -65,12 +69,15 @@ async function getDirtyTables() {
 
 afterEach(async () => {
   const dirty = await getDirtyTables();
-  if (dirty.length === 0) return;
   await db.sequelize.query("SET FOREIGN_KEY_CHECKS = 0");
   try {
     for (const table of dirty) {
       await db.sequelize.query(`TRUNCATE TABLE \`${table}\``);
     }
+    // Los tipos de actualización de sistema quedan; los que creó el test no (ya no los referencia nada: se truncaron OC y líneas).
+    await db.sequelize.query("DELETE FROM AdjustmentTypes WHERE is_system = 0");
+    // Y los de sistema vuelven a su estado original por si un test los tocó.
+    await db.sequelize.query("UPDATE AdjustmentTypes SET active = 1 WHERE is_system = 1");
   } finally {
     await db.sequelize.query("SET FOREIGN_KEY_CHECKS = 1");
   }
