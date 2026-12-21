@@ -3,6 +3,25 @@
 const db = require("../../models");
 const { createActor, as } = require("../helpers/auth");
 
+// `Roles` no se trunca entre tests (lo siembra runSeed), y el nombre de un rol es único: los roles que crean estos tests (con nombres fijos como "Otro" o "Copia admin")
+// sobrevivían a la corrida y la siguiente corrida sobre la misma base fallaba con "name must be unique". Cada test borra los que creó, y al empezar se barren los que dejó una corrida
+// anterior (cortada, o de antes de este arreglo).
+// Va a nivel de archivo (no dentro del describe) para correr DESPUÉS del truncate de los usuarios, que son los que referencian a esos roles.
+const OWN_NAMES = ["Gestión de personal", "Gestión de personal + facturación", "Otro", "Operario con extras", "Copia", "Copia admin", "Vacío"];
+let baselineRoleId = 0;
+beforeAll(async () => {
+  await db.sequelize.query("DELETE FROM role_permission WHERE role_id IN (SELECT id FROM Roles WHERE name IN (?))", { replacements: [OWN_NAMES] });
+  await db.sequelize.query("DELETE FROM Roles WHERE name IN (?)", { replacements: [OWN_NAMES] });
+});
+beforeEach(async () => {
+  const [[row]] = await db.sequelize.query("SELECT COALESCE(MAX(id), 0) AS maxId FROM Roles");
+  baselineRoleId = Number(row.maxId);
+});
+afterEach(async () => {
+  await db.sequelize.query("DELETE FROM role_permission WHERE role_id > ?", { replacements: [baselineRoleId] });
+  await db.sequelize.query("DELETE FROM Roles WHERE id > ?", { replacements: [baselineRoleId] });
+});
+
 let n = 0;
 const makeRole = async ({ level = 50, name, has_dashboard_access = true, is_system = false } = {}) => {
   n += 1;

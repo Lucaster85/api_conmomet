@@ -112,7 +112,6 @@ describe("PUT /adjustment-types/:id", () => {
     const renamed = await as(actor).put(`/adjustment-types/${ipc.id}`).send({ name: "IPC (INDEC)" });
     expect(renamed.status).toBe(200);
     expect(renamed.body.data).toMatchObject({ key: "ipc_indec", name: "IPC (INDEC)" });
-    await ipc.update({ name: "IPC INDEC" }); // los de sistema no se truncan entre tests
   });
 
   it("ignora un intento de cambiar la clave", async () => {

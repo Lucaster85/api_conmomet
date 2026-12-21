@@ -56,9 +56,18 @@ migraciones con `bulkInsert` incondicional, no de `runSeed`: `Providers` (la fil
 sufijo random en cualquier columna `unique` (ver `test/factories/budget.js#createMaterialUnit`)
 — no se limpian entre corridas sueltas de `test:integration` sin un `db:test:reset` en el medio.
 
-Todo lo demás (`Users`, `Budgets`, `BudgetLaborLines`, etc.) se trunca después de cada test.
+Todo lo demás (`Users`, `Budgets`, `BudgetLaborLines`, etc.) se trunca después de cada test, y
+**también al arrancar la suite** (`globalSetup.js`): una corrida cortada a mitad de un test
+(timeout, suspensión de la Mac, Ctrl+C) no contamina la siguiente. La lógica está en
+`test/setup/truncateTables.js`; `truncate.js` solo tiene los hooks de Jest.
 Ningún test debe asumir que el usuario admin del seed existe — minteá tus propios actores con
 `test/helpers/auth.js#createActor`.
+
+`Roles` y `AdjustmentTypes` **no se truncan**, así que un test que crea filas ahí con nombres fijos
+tiene que borrarlas: los nombres de rol son únicos y la siguiente corrida sobre la misma base
+chocaría con `name must be unique`. Ver `roles.duplicate.test.js` (borra los roles que crea) y
+`test/setup/resetAdjustmentTypes.js` (devuelve los tipos de actualización de sistema a como los deja
+la migración y borra los que creó un test).
 
 ## Escribir un test nuevo
 
