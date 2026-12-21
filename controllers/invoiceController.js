@@ -236,6 +236,7 @@ function serializeInvoice(invoice) {
       adjustment_type_name: adjustmentType ? adjustmentType.name : null,
       purchaseOrder: l.purchaseOrder ? withTypeName(l.purchaseOrder) : l.purchaseOrder,
       percent: toNum(l.percent),
+      total_percent: toNum(l.total_percent),
       net_amount: toNum(l.net_amount),
       progressEntry: l.progressEntry ? { ...l.progressEntry, percent: toNum(l.progressEntry.percent) } : l.progressEntry,
       adjustment_percent: toNum(l.adjustment_percent),
@@ -736,9 +737,28 @@ module.exports = {
       await withCredits(visible);
       await withAdjustments(visible);
 
+      // Archivos del presupuesto (el documento armado por fuera, FLOWS.md §97), para abrirlos desde acá sin pasar por la vista previa. Son el presupuesto completo, con precios:
+      // sin budget_prices_read no se envían (mismo criterio que en Presupuestos).
+      const budgetAttachments = userHasPermission(req.user, "budget_prices_read")
+        ? await db.BudgetAttachment.findAll({
+          where: { budget_id: budget.id },
+          attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+          include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+          order: [["id", "ASC"]],
+        })
+        : undefined;
+
       return res.status(200).json({
         data: {
           budget: budgetHeader(budget),
+          budget_attachments: budgetAttachments,
+          // Documentos firmados por el cliente (FLOWS.md §114): es la aprobación en la que se apoya la facturación, los ve quien ve Facturación.
+          approval_files: await db.BudgetApprovalFile.findAll({
+            where: { budget_id: budget.id },
+            attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+            include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+            order: [["id", "ASC"]],
+          }),
           billing: summary,
           hour_buckets: data.hours ? data.hours.hour_buckets : [],
           invoices: visible,

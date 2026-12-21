@@ -8,6 +8,7 @@ module.exports = () => {
       Budget.belongsTo(models.Client, { foreignKey: "client_id", as: "client" });
       Budget.belongsTo(models.AdjustmentType, { foreignKey: "adjustment_type", targetKey: "key", as: "adjustmentType", constraints: false });
       Budget.hasMany(models.BudgetAttachment, { foreignKey: "budget_id", as: "attachments" });
+      Budget.hasMany(models.BudgetApprovalFile, { foreignKey: "budget_id", as: "approvalFiles" });
       Budget.belongsTo(models.Plant, { foreignKey: "plant_id", as: "plant" });
       Budget.belongsTo(models.Project, { foreignKey: "project_id", as: "project" });
       Budget.belongsTo(models.Project, { foreignKey: "parent_project_id", as: "parentProject" });
@@ -127,7 +128,7 @@ module.exports = () => {
     },
     approved_document_url: {
       type: DataTypes.STRING(500),
-      comment: "Documento firmado subido a R2 al aprobar (opcional)",
+      comment: "LEGADO: el documento firmado de antes de BudgetApprovalFiles (FLOWS.md §114). Ya no se escribe; la migración lo copió a la tabla nueva.",
     },
     approved_by_supervisor_id: {
       type: DataTypes.INTEGER,

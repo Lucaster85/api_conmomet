@@ -36,6 +36,8 @@ module.exports = () => {
     adjustment_base_amount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     description: { type: DataTypes.STRING(255), allowNull: true },
     percent: { type: DataTypes.DECIMAL(7, 4), allowNull: true },
+    // Solo en las líneas que salieron de "Facturar un % del total del presupuesto" (FLOWS.md §112): ese %. `percent` sigue siendo el de su concepto.
+    total_percent: { type: DataTypes.DECIMAL(7, 4), allowNull: true },
     net_amount: { type: DataTypes.DECIMAL(14, 2), allowNull: false },
     base_gross_amount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     base_discount_percent: { type: DataTypes.DECIMAL(5, 2), allowNull: true },

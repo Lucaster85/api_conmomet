@@ -140,6 +140,7 @@ const FILE_GROUPS = [
   ["Media", "media", "url", null, null, "image"],
   ["Ocas", "approved", "approved_img_url", null, null, "image"],
   ["Budgets", "approved", "approved_document_url", null, null, "doc"],
+  ["BudgetApprovalFiles", "approved", "file_url", "file_key", "file_name", "doc"],
   ["PayrollEntries", "signature", "signature_url", "signature_key", "signature_name", "signature"],
   ["ProjectLogEntryFiles", "file", "file_url", "file_key", "file_name", "doc"],
   ["QuoteRequestFiles", "file", "file_url", "file_key", "file_name", "doc"],

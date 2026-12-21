@@ -2,12 +2,13 @@ const { sendServerError } = require("../helpers/httpErrors");
 const { Op } = require("sequelize");
 const db = require("../models");
 const { createProjectFromBudget, buildRubroHoursBreakdown, replaceProjectHourBudgets } = require("../services/projectFactory");
-const { uploadToR2, userHasPermission, computeTotalsByCurrency, notify } = require("../helpers");
+const { userHasPermission, computeTotalsByCurrency, notify } = require("../helpers");
 const { applyPriceVisibility, peelAuditContext } = require("../helpers/budgetTotals");
 const { recordAudit } = require("../services/auditLogService");
 const { snapshotFields, diffFields, diffLines, isEmptyDiff } = require("../helpers/budgetAuditDiff");
 const { sanitizeRichText, richTextToPlain, plainToRichText } = require("../helpers/richText");
 const { resolveCommercialTerms } = require("../services/budgetCommercialTerms");
+const { saveApprovalFiles } = require("./budgetApprovalFileController");
 const { describeLaborLine, describeMaterialLine } = require("../helpers/budgetAuditDescribe");
 const { writeStatusLog, resolveQuoteRequestParticipants } = require("../services/quoteRequestLogService");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
@@ -263,6 +264,13 @@ const budgetDetailInclude = [
     // Mismo motivo que en laborLines (ver saveMaterialItems).
     order: [["id", "ASC"]],
   },
+  // Documentos firmados por el cliente (FLOWS.md §114). Se exponen como `approval_files`.
+  {
+    model: db.BudgetApprovalFile, as: "approvalFiles", separate: true,
+    attributes: ["id", "budget_id", "file_url", "file_name", "mime_type", "size_bytes", "createdAt"],
+    include: [{ model: db.User, as: "uploader", attributes: ["id", "name", "lastname"] }],
+    order: [["id", "ASC"]],
+  },
   // Archivos externos (FLOWS.md §97). `separate`: otra hasMany en el mismo JOIN multiplicaría filas.
   {
     model: db.BudgetAttachment, as: "attachments", separate: true,
@@ -299,7 +307,9 @@ async function loadBillingStatuses(budgetInstances, user) {
 // El costo/margen es más sensible que el precio de venta — se gatea con material_costs_read,
 // un permiso aparte de budgets_read (ver FLOWS.md).
 async function withTotals(budgetInstance, user) {
-  const { adjustmentType, ...data } = budgetInstance.toJSON();
+  const { adjustmentType, approvalFiles, ...data } = budgetInstance.toJSON();
+  // Documentos firmados por el cliente (FLOWS.md §114): los ve quien ve el presupuesto, como antes el único `approved_document_url`.
+  data.approval_files = approvalFiles || [];
   // Condiciones comerciales propuestas (FLOWS.md §110): DECIMAL llega como string y el nombre del tipo sale del catálogo.
   data.advance_percent = data.advance_percent === null || data.advance_percent === undefined ? null : Number(data.advance_percent);
   data.adjustment_type_name = adjustmentType ? adjustmentType.name : null;
@@ -1148,7 +1158,8 @@ module.exports = {
   changeStatus: async (req, res) => {
     const { id } = req.params;
     const { status, rejection_reason, approved_by_supervisor_id } = req.body;
-    const file = req.file;
+    // Documentos firmados: `files` (varios) o `file` (uno, el formato anterior) — FLOWS.md §114.
+    const approvalFiles = [...((req.files && req.files.files) || []), ...((req.files && req.files.file) || [])];
 
     // N° con el que el cliente identifica este presupuesto: opcional, solo se toma al enviar.
     // Si todavía no lo tienen se carga después con PUT /budgets/:id/client-budget-number.
@@ -1213,13 +1224,12 @@ module.exports = {
         if (approved_by_supervisor_id) {
           updates.approved_by_supervisor_id = approved_by_supervisor_id;
         }
-        if (file) {
-          updates.approved_document_url = await uploadToR2(file, `budgets/${budget.id}`);
-        }
       }
 
       const fromStatus = budget.status;
       await budget.update(updates);
+      // Los documentos firmados van a su tabla (se pueden sumar más después, con el presupuesto aprobado). Un archivo que falla no tira la aprobación: queda el aviso.
+      const approvalWarnings = status === "approved" ? await saveApprovalFiles(budget.id, approvalFiles, req.user.id) : [];
 
       // Historial de cambios de estado (ver FLOWS.md §35, Etapa 3). No hay columna
       // `rejected_by` en Budget — a diferencia de `approved_by`, no hacía falta una hasta
@@ -1252,7 +1262,7 @@ module.exports = {
       }
 
       const fullBudget = await db.Budget.findByPk(budget.id, { include: budgetDetailInclude });
-      return res.status(200).json({ data: await withTotals(fullBudget, req.user) });
+      return res.status(200).json({ data: await withTotals(fullBudget, req.user), warnings: approvalWarnings });
     } catch (error) {
       return sendServerError(res, error);
     }
