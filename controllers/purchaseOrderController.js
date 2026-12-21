@@ -4,6 +4,7 @@ const db = require("../models");
 const { recordAudit } = require("../services/auditLogService");
 const docs = require("../services/billingDocsService");
 const billing = require("../services/billingService");
+const adjustmentTypes = require("../services/adjustmentTypeService");
 
 /**
  * OC del cliente (PLAN_ARCA.md §3.1, FLOWS.md §69). Todo cuelga de /invoices, así que middlewares/auth.js lo resuelve con invoices_read / write /
@@ -15,7 +16,6 @@ const billing = require("../services/billingService");
  */
 
 const CONCEPTS = ["materials", "labor", "all"];
-const ADJUSTMENT_TYPES = ["ipc_indec", "uocra", "other"];
 const CURRENCIES = ["ARS", "USD"];
 const MAX_ITEMS = 100;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -57,7 +57,8 @@ async function findApprovedBudget(budgetId, transaction) {
 }
 
 /** Valida los datos de una OC y devuelve los valores y las posiciones listos para guardar. */
-function parseOrder(body, budget) {
+// `currentType`: la actualización que la OC ya tenía al editarla o reemplazarla (se puede conservar aunque se haya desactivado).
+async function parseOrder(body, budget, { currentType = null } = {}) {
   const number = String(body.number === undefined || body.number === null ? "" : body.number).trim();
   if (!number) throw fail("El número de OC es obligatorio.");
   if (number.length > 60) throw fail("El número de OC admite hasta 60 caracteres.");
@@ -76,9 +77,17 @@ function parseOrder(body, budget) {
     amount = Math.round(amount * 100) / 100;
   }
 
+  // Anticipo que fija la OC (FLOWS.md §111): vacío = la OC no lo dice, 0 = sin anticipo. Se coteja contra el del presupuesto.
+  let advancePercent = emptyToNull(body.advance_percent);
+  if (advancePercent !== null) {
+    advancePercent = Number(typeof advancePercent === "string" ? advancePercent.replace(",", ".") : advancePercent);
+    if (!Number.isFinite(advancePercent) || advancePercent < 0 || advancePercent > 100) throw fail("El anticipo tiene que ser un porcentaje entre 0 y 100.");
+    advancePercent = Math.round(advancePercent * 100) / 100;
+  }
+
   const allowsAdjustment = toBool(body.allows_adjustment) === true;
-  const adjustmentType = emptyToNull(body.adjustment_type) || "ipc_indec";
-  if (!ADJUSTMENT_TYPES.includes(adjustmentType)) throw fail("El tipo de ajuste no es válido.");
+  // El tipo sale del catálogo (AdjustmentTypes, FLOWS.md §109): tiene que existir y estar activo, salvo el que la OC ya tenía.
+  const adjustmentType = (await adjustmentTypes.assertUsable(emptyToNull(body.adjustment_type) || adjustmentTypes.DEFAULT_KEY, { allowKeys: currentType ? [currentType] : [] })).key;
 
   const rawItems = body.items === undefined || body.items === null ? [] : body.items;
   if (!Array.isArray(rawItems)) throw fail("Las posiciones de la OC no tienen un formato válido.");
@@ -103,6 +112,7 @@ function parseOrder(body, budget) {
       currency,
       amount,
       payment_terms: text(body.payment_terms, 5000),
+      advance_percent: advancePercent,
       allows_adjustment: allowsAdjustment,
       adjustment_type: adjustmentType,
       // Las notas del ajuste solo tienen sentido si la OC lo admite.
@@ -132,7 +142,11 @@ const liveLinesOf = (orderId, transaction) =>
 async function auditOrder(order, action, userId, transaction, context = {}) {
   await recordAudit({
     entityType: "ClientPurchaseOrder", entityId: order.id, action, amount: order.amount === null ? undefined : Number(order.amount),
-    context: { number: order.number, budget_id: order.budget_id, currency: order.currency, status: order.status, ...context }, userId,
+    context: {
+      number: order.number, budget_id: order.budget_id, currency: order.currency, status: order.status,
+      advance_percent: order.advance_percent === null || order.advance_percent === undefined ? null : Number(order.advance_percent),
+      allows_adjustment: !!order.allows_adjustment, adjustment_type: order.adjustment_type, ...context,
+    }, userId,
   }, transaction);
 }
 
@@ -142,7 +156,7 @@ module.exports = {
     try {
       const body = parseBody(req);
       const budget = await findApprovedBudget(body.budget_id);
-      const parsed = parseOrder(body, budget);
+      const parsed = await parseOrder(body, budget);
       await assertUniqueActiveNumber(budget.id, parsed.values.number);
 
       const order = await db.sequelize.transaction(async (transaction) => {
@@ -169,7 +183,7 @@ module.exports = {
       if (!order) throw fail("OC no encontrada.", 404);
       if (order.status !== "active") throw fail("Solo se puede editar una OC vigente.", 409);
 
-      const parsed = parseOrder(parseBody(req), order.budget);
+      const parsed = await parseOrder(parseBody(req), order.budget, { currentType: order.adjustment_type });
       await assertUniqueActiveNumber(order.budget_id, parsed.values.number, { excludeId: order.id });
 
       // Con facturas contra la OC no se pueden cambiar la moneda ni el concepto, ni bajar el monto por debajo de lo ya facturado.
@@ -230,7 +244,7 @@ module.exports = {
       if (!old) throw fail("OC no encontrada.", 404);
       if (old.status !== "active") throw fail("Solo se puede reemplazar una OC vigente.", 409);
 
-      const parsed = parseOrder(body, old.budget);
+      const parsed = await parseOrder(body, old.budget, { currentType: old.adjustment_type });
       await assertUniqueActiveNumber(old.budget_id, parsed.values.number, { excludeId: old.id });
 
       // B9: las facturas vigentes de la OC original pasan a la nueva. Tiene que poder recibirlas: misma moneda, concepto compatible y monto suficiente.

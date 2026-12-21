@@ -11,6 +11,7 @@ module.exports = () => {
       ClientPurchaseOrder.belongsTo(models.ClientPurchaseOrder, { foreignKey: "replaces_id", as: "replaces" });
       ClientPurchaseOrder.hasMany(models.ClientPurchaseOrderItem, { foreignKey: "purchase_order_id", as: "items" });
       ClientPurchaseOrder.hasMany(models.ClientPurchaseOrderFile, { foreignKey: "purchase_order_id", as: "files" });
+      ClientPurchaseOrder.belongsTo(models.AdjustmentType, { foreignKey: "adjustment_type", targetKey: "key", as: "adjustmentType", constraints: false });
       ClientPurchaseOrder.hasMany(models.SuretyBond, { foreignKey: "purchase_order_id", as: "suretyBonds" });
     }
   }
@@ -22,8 +23,11 @@ module.exports = () => {
     currency: { type: DataTypes.ENUM("ARS", "USD"), allowNull: false },
     amount: { type: DataTypes.DECIMAL(14, 2), allowNull: true },
     payment_terms: { type: DataTypes.TEXT, allowNull: true },
+    // Anticipo que fija la OC (% del total). NULL = la OC no lo dice, 0 = sin anticipo. Se coteja con Budgets.advance_percent (FLOWS.md §111).
+    advance_percent: { type: DataTypes.DECIMAL(5, 2), allowNull: true },
     allows_adjustment: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
-    adjustment_type: { type: DataTypes.ENUM("ipc_indec", "uocra", "other"), allowNull: false, defaultValue: "ipc_indec" },
+    // Clave de AdjustmentTypes (catálogo configurable, FLOWS.md §109); la FK la crea la migración.
+    adjustment_type: { type: DataTypes.STRING(40), allowNull: false, defaultValue: "ipc_indec" },
     adjustment_notes: { type: DataTypes.TEXT, allowNull: true },
     status: { type: DataTypes.ENUM("active", "rejected", "replaced"), allowNull: false, defaultValue: "active" },
     rejection_reason: { type: DataTypes.TEXT, allowNull: true },

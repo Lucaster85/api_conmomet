@@ -52,6 +52,15 @@ describe("arca invoicePdf — modelo", () => {
     expect(lineDescription({ concept: "materials", percent: 10, description: null, budget: { number: "PRES-2026-020", client_budget_number: "A-20", title: "Montaje" } }, null)).toBe("Se factura el 10% de materiales — Pres. cliente A-20 Montaje");
   });
 
+  it("una línea de \"% del total\" cita ese %, con y sin OC, y la descripción manual sigue ganando (FLOWS.md §112)", () => {
+    const budget = { number: "PRES-2026-020", client_budget_number: "PRES-2026-020", title: "Montaje" };
+    const line = { concept: "materials", percent: 100, total_percent: 50, description: null, purchaseOrder: { number: "117242" } };
+    expect(lineDescription(line, budget)).toBe("Se factura el 50% del total del presupuesto — materiales — OC 117242 · Pres. cliente PRES-2026-020 Montaje");
+    expect(lineDescription({ ...line, concept: "labor", purchaseOrder: null }, budget)).toBe("Se factura el 50% del total del presupuesto — mano de obra — Pres. cliente PRES-2026-020 Montaje");
+    expect(lineDescription({ ...line, total_percent: "33.3333", purchaseOrder: null }, null)).toBe("Se factura el 33,3333% del total del presupuesto — materiales");
+    expect(lineDescription({ ...line, description: "Anticipo según OC" }, budget)).toBe("Anticipo según OC");
+  });
+
   it("si el presupuesto no tiene N° del cliente, la línea lo dice en vez de usar el nuestro", () => {
     const budget = { number: "PRES-2026-012", client_budget_number: null, title: "Cañerías" };
     expect(lineDescription({ concept: "materials", percent: 30, description: null }, budget)).toBe("Se factura el 30% de materiales — Sin N° de pres. cliente Cañerías");

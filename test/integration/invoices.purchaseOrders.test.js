@@ -126,6 +126,170 @@ describe("PUT /invoices/purchase-orders/:id", () => {
     expect(res.status).toBe(409);
   });
 
+  describe("tipo de actualización del catálogo (FLOWS.md §109)", () => {
+    const newType = (actor, name = "Dólar") => as(actor).post("/adjustment-types").send({ name }).then((r) => r.body.data);
+
+    it("acepta un tipo agregado en Configuración General y devuelve su nombre", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key });
+      expect(res.status).toBe(201);
+      expect(res.body.data).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+      const detail = (await as(actor).get(`/invoices/billables/${budget.id}`)).body.data;
+      expect(detail.purchase_orders[0]).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+    });
+
+    it("sin tipo usa IPC INDEC y devuelve su nombre", async () => {
+      const { actor, budget } = await setup();
+      const res = await createOrder(actor, budget.id);
+      expect(res.body.data).toMatchObject({ adjustment_type: "ipc_indec", adjustment_type_name: "IPC INDEC" });
+    });
+
+    it("rechaza con 400 un tipo que no existe", async () => {
+      const { actor, budget } = await setup();
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: "inventado" });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/tipo de ajuste/);
+    });
+
+    it("rechaza con 400 un tipo desactivado en una OC nueva", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      const res = await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/desactivado/);
+    });
+
+    it("al editar, conserva el tipo que ya tenía aunque se haya desactivado; no admite pasar a otro desactivado", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const euro = await newType(admin, "Euro");
+      const created = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key })).body.data;
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      await as(admin).put(`/adjustment-types/${euro.id}`).send({ active: false });
+
+      const kept = await as(actor).put(`/invoices/purchase-orders/${created.id}`).send(orderBody(budget.id, { allows_adjustment: true, adjustment_type: dolar.key, payment_terms: "45 días" }));
+      expect(kept.status).toBe(200);
+      expect(kept.body.data).toMatchObject({ adjustment_type: "dolar", adjustment_type_name: "Dólar" });
+
+      const moved = await as(actor).put(`/invoices/purchase-orders/${created.id}`).send(orderBody(budget.id, { allows_adjustment: true, adjustment_type: euro.key }));
+      expect(moved.status).toBe(400);
+    });
+
+    it("al reemplazar, también conserva el tipo desactivado que ya tenía", async () => {
+      const { actor, budget } = await setup();
+      const admin = await createActor({ permissions: ["system_settings_update"] });
+      const dolar = await newType(admin);
+      const old = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: dolar.key })).body.data;
+      await as(admin).put(`/adjustment-types/${dolar.id}`).send({ active: false });
+      const res = await as(actor).post(`/invoices/purchase-orders/${old.id}/replace`).send({ ...orderBody(budget.id, { allows_adjustment: true, adjustment_type: dolar.key }), reason: "Corrección" });
+      expect(res.status).toBe(201);
+      expect(res.body.data.adjustment_type).toBe("dolar");
+    });
+  });
+
+  describe("anticipo de la OC y cotejo con lo propuesto (FLOWS.md §111)", () => {
+    const termsOf = async (actor, budget) => (await as(actor).get(`/invoices/billables/${budget.id}`)).body.data;
+
+    it("guarda el anticipo en el alta, la edición y el reemplazo (vacío = la OC no lo dice, 0 = sin anticipo)", async () => {
+      const { actor, budget } = await setup();
+      const created = await createOrder(actor, budget.id, { advance_percent: 30 });
+      expect(created.status).toBe(201);
+      expect(created.body.data.advance_percent).toBe(30);
+      expect((await createOrder(actor, budget.id, { number: "OC-2" })).body.data.advance_percent).toBeNull();
+      expect((await createOrder(actor, budget.id, { number: "OC-3", advance_percent: 0 })).body.data.advance_percent).toBe(0);
+
+      const edited = await as(actor).put(`/invoices/purchase-orders/${created.body.data.id}`).send(orderBody(budget.id, { advance_percent: "25,5" }));
+      expect(edited.body.data.advance_percent).toBe(25.5);
+
+      const replaced = await as(actor).post(`/invoices/purchase-orders/${created.body.data.id}/replace`).send(orderBody(budget.id, { advance_percent: 40, reason: "Nueva versión" }));
+      expect(replaced.status).toBe(201);
+      expect(replaced.body.data.advance_percent).toBe(40);
+    });
+
+    it("también llega como multipart", async () => {
+      const { actor, budget } = await setup();
+      const res = await as(actor).post("/invoices/purchase-orders")
+        .field("budget_id", String(budget.id)).field("number", "OC-7").field("date", "2026-11-10").field("advance_percent", "35");
+      expect(res.status).toBe(201);
+      expect(res.body.data.advance_percent).toBe(35);
+    });
+
+    it.each([["mayor a 100", 120], ["negativo", -5], ["que no es un número", "mucho"]])("rechaza un anticipo %s", async (_label, value) => {
+      const { actor, budget } = await setup();
+      const res = await createOrder(actor, budget.id, { advance_percent: value });
+      expect(res.status).toBe(400);
+      expect(res.body.error).toMatch(/entre 0 y 100/);
+    });
+
+    it("el anticipo queda en la auditoría de la OC", async () => {
+      const { actor, budget } = await setup();
+      const created = (await createOrder(actor, budget.id, { advance_percent: 30 })).body.data;
+      const log = await db.AuditLog.findOne({ where: { entity_type: "ClientPurchaseOrder", entity_id: created.id, action: "create" } });
+      expect(log.context.advance_percent).toBe(30);
+    });
+
+    it("el detalle trae lo propuesto por el presupuesto y, en cada OC vigente, el cotejo", async () => {
+      const { actor, budget } = await setup(FULL, { advance_percent: 40, allows_adjustment: true, adjustment_type: "ipc_indec" });
+      await createOrder(actor, budget.id, { advance_percent: 30, allows_adjustment: true, adjustment_type: "uocra" });
+
+      const detail = await termsOf(actor, budget);
+      expect(detail.commercial_terms).toMatchObject({ advance_percent: 40, allows_adjustment: true, adjustment_type: "ipc_indec", adjustment_type_name: "IPC INDEC" });
+      expect(detail.purchase_orders[0].terms_comparison).toMatchObject({
+        advance: { proposed: 40, ordered: 30, status: "differs" },
+        adjustment: { proposed: { allows: true, type: "ipc_indec", type_name: "IPC INDEC" }, ordered: { allows: true, type: "uocra", type_name: "UOCRA" }, status: "differs" },
+      });
+    });
+
+    it("coincide cuando la OC fija lo mismo, y la OC que no dice el anticipo figura como 'la OC no lo indica'", async () => {
+      const { actor, budget } = await setup(FULL, { advance_percent: 40, allows_adjustment: false });
+      await createOrder(actor, budget.id, { number: "OC-A", advance_percent: 40, allows_adjustment: false });
+      await createOrder(actor, budget.id, { number: "OC-B" });
+
+      const comparisons = Object.fromEntries((await termsOf(actor, budget)).purchase_orders.map((o) => [o.number, o.terms_comparison]));
+      expect(comparisons["OC-A"].advance.status).toBe("match");
+      expect(comparisons["OC-A"].adjustment.status).toBe("match");
+      expect(comparisons["OC-B"].advance.status).toBe("not_in_order");
+    });
+
+    it("las OC rechazadas o reemplazadas no traen cotejo", async () => {
+      const { actor, budget } = await setup(FULL, { advance_percent: 40 });
+      const created = (await createOrder(actor, budget.id, { advance_percent: 30 })).body.data;
+      await as(actor).put(`/invoices/purchase-orders/${created.id}/reject`).send({ reason: "Mal cargada" });
+      const rejected = (await termsOf(actor, budget)).purchase_orders[0];
+      expect(rejected.status).toBe("rejected");
+      expect(rejected.terms_comparison).toBeUndefined();
+    });
+
+    it("un presupuesto que no propuso nada: todo 'no propuesto' y sin chip en el listado", async () => {
+      const { actor, budget } = await setup();
+      await createOrder(actor, budget.id, { advance_percent: 30, allows_adjustment: true, adjustment_type: "uocra" });
+      const detail = await termsOf(actor, budget);
+      expect(detail.commercial_terms).toMatchObject({ advance_percent: null, allows_adjustment: null });
+      expect(detail.purchase_orders[0].terms_comparison).toMatchObject({ advance: { status: "not_proposed" }, adjustment: { status: "not_proposed" } });
+      const row = (await as(actor).get("/invoices/billables")).body.data.find((r) => r.id === budget.id);
+      expect(row.purchase_order.terms_differ).toBe(false);
+    });
+
+    it("el listado marca 'terms_differ' cuando alguna OC vigente difiere, no cuando solo no lo indica", async () => {
+      const differs = await setup(FULL, { advance_percent: 40 });
+      await createOrder(differs.actor, differs.budget.id, { advance_percent: 30 });
+      const silent = await setup(FULL, { advance_percent: 40 });
+      await createOrder(silent.actor, silent.budget.id, {});
+      const same = await setup(FULL, { advance_percent: 40 });
+      await createOrder(same.actor, same.budget.id, { advance_percent: 40 });
+
+      const rowOf = async (ctx) => (await as(ctx.actor).get("/invoices/billables")).body.data.find((r) => r.id === ctx.budget.id);
+      expect((await rowOf(differs)).purchase_order.terms_differ).toBe(true);
+      expect((await rowOf(silent)).purchase_order.terms_differ).toBe(false);
+      expect((await rowOf(same)).purchase_order.terms_differ).toBe(false);
+    });
+  });
+
   it("limpia las notas de ajuste si la OC deja de admitirlo", async () => {
     const { actor, budget } = await setup();
     const created = (await createOrder(actor, budget.id, { allows_adjustment: true, adjustment_type: "uocra", adjustment_notes: "Cada 3 meses" })).body.data;

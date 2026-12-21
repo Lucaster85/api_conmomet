@@ -17,7 +17,7 @@ const { currentProgress } = require("./budgetProgressService");
  * Los DECIMAL de Sequelize llegan como string — todo pasa por Number() antes de sumar.
  */
 
-const { CONCEPTS, CURRENCIES, TOLERANCE, round2, round4, num, sumBilled, scopeInvoices } = require("./billingMath");
+const { CONCEPTS, CURRENCIES, TOLERANCE, round2, round4, num, sumBilled, scopeInvoices, splitTotalPercent } = require("./billingMath");
 
 /** Bases (bruto, % de bonificación y neto redondeado) por moneda y concepto. */
 function computeBudgetBillingBases(budget, laborLines, materialItems) {
@@ -113,6 +113,19 @@ function buildBillingSummary(budget, { laborLines, materialItems, invoices, hour
     }
   }
 
+  // Total del presupuesto por moneda (materiales + mano de obra, FLOWS.md §112): lo que alimenta la tarjeta "Total del presupuesto" y la opción "Facturar % del total".
+  const totals = {};
+  for (const currency of CURRENCIES) {
+    const base = round2(bases[currency].materials.net + bases[currency].labor.net);
+    const done = round2(billed[currency].materials + billed[currency].labor);
+    totals[currency] = {
+      base,
+      billed: done,
+      balance: round2(balances[currency].materials + balances[currency].labor),
+      billed_percent: base > 0 ? round4((done / base) * 100) : 0,
+    };
+  }
+
   // Cobros pendientes: lo que ya se facturó y todavía no se cobró. Los "sin factura" solo cuentan
   // para quien puede verlos — para el resto, el indicador no tiene que delatar que existen.
   const visibleLive = payable.filter((inv) => canSeeUnofficial || inv.voucher_type !== "sin_factura");
@@ -144,6 +157,7 @@ function buildBillingSummary(budget, { laborLines, materialItems, invoices, hour
     billed,
     adjustments,
     balances,
+    totals,
     billed_percent: billedPercent,
     covered_by_reserved: coveredByReserved,
     has_balance: hasBalance,
@@ -341,7 +355,7 @@ async function validateInvoiceLines({ budgets, defaultBudgetId = null, currency,
   const consumedBudget = new Map();
   const consumedOrder = new Map();
 
-  return lines.map((line) => {
+  const normalized = lines.map((line) => {
     const budgetId = Number(line.budget_id || defaultBudgetId);
     const ctx = context.get(budgetId);
     if (!ctx) throw fail("Una de las líneas es de un presupuesto que no es parte de esta factura.");
@@ -370,6 +384,13 @@ async function validateInvoiceLines({ budgets, defaultBudgetId = null, currency,
       if (!entry) throw fail("El avance elegido no existe.");
       if (entry.budget_id !== budgetId) throw fail(`El avance elegido no pertenece al presupuesto de la línea${where}.`);
       if (entry.status === "rejected") throw fail("El avance elegido es de un certificado rechazado.");
+    }
+
+    // Marca de "% del total del presupuesto" (FLOWS.md §112): se valida en conjunto, abajo, con las demás líneas del presupuesto.
+    let totalPercent = null;
+    if (line.total_percent !== undefined && line.total_percent !== null && line.total_percent !== "") {
+      totalPercent = round4(line.total_percent);
+      if (!(totalPercent > 0 && totalPercent <= 100)) throw fail("El % del total del presupuesto tiene que ser mayor a 0 y hasta 100.");
     }
 
     const key = `${budgetId}|${orderId || 0}|${line.concept}`;
@@ -417,12 +438,33 @@ async function validateInvoiceLines({ budgets, defaultBudgetId = null, currency,
       concept: line.concept,
       description: line.description ? String(line.description).trim().slice(0, 255) || null : null,
       percent,
+      total_percent: totalPercent,
       net_amount: net,
       base_gross_amount: base.gross,
       base_discount_percent: base.discount_percent,
       base_net_amount: base.net,
     };
   });
+
+  // "% del total" (FLOWS.md §112): si una línea de un presupuesto trae la marca, TODAS sus líneas de materiales y mano de obra en la factura la traen con el mismo valor y su suma es
+  // total × %. Así la etiqueta nunca miente: una línea marcada sin su par cuando el otro concepto tiene saldo, o un monto editado a mano, deja de sumar y se rechaza. El saldo por
+  // concepto y la OC se validaron arriba, línea por línea. Tolerancia: 1 centavo o la mitad del 4º decimal del % (el % se guarda a 4 decimales).
+  for (const [budgetId, ctx] of context) {
+    const own = normalized.filter((l) => l.budget_id === budgetId);
+    const marks = [...new Set(own.map((l) => l.total_percent))];
+    if (marks.every((m) => m === null)) continue;
+    const where = budgets.size > 1 ? ` del presupuesto ${ctx.budget.number}` : "";
+    if (marks.length !== 1 || marks[0] === null) {
+      throw fail(`Las líneas${where} de «% del total» tienen que ir todas con el mismo porcentaje: si cambiaste un monto o sacaste una línea, facturá por concepto.`);
+    }
+    const total = round2(ctx.bases[currency].materials.net + ctx.bases[currency].labor.net);
+    const expected = round2((total * marks[0]) / 100);
+    const sum = round2(own.reduce((acc, l) => acc + l.net_amount, 0));
+    if (Math.abs(sum - expected) > Math.max(TOLERANCE, total * 0.0000005)) {
+      throw fail(`Las líneas${where} no suman el ${marks[0].toLocaleString("es-AR", { maximumFractionDigits: 4 })}% del total del presupuesto (${currency} ${expected.toLocaleString("es-AR", { minimumFractionDigits: 2 })}): si cambiaste un monto o sacaste una línea, facturá por concepto.`);
+    }
+  }
+  return normalized;
 }
 
 /** Neto, IVA y total de una factura a partir de sus líneas y la alícuota. Lo calcula el servidor. */
@@ -444,5 +486,6 @@ module.exports = {
   purchaseOrderBalances,
   computeBillingSummaries,
   validateInvoiceLines,
+  splitTotalPercent,
   computeInvoiceTotals,
 };

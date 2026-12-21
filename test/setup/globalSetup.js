@@ -24,6 +24,10 @@ module.exports = async () => {
     // crear la suya: se vacía acá, una vez, para que todos los tests partan del mismo estado.
     await db.sequelize.query("DELETE FROM ConsentTexts");
 
+    // Una corrida anterior cortada a mitad de un test (un timeout, la suspensión de la Mac, un Ctrl+C) deja filas sin limpiar: el primer test de la corrida siguiente
+    // chocaba con ellas ("email must be unique"). Se parte siempre de una base limpia; también restaura los tipos de actualización de sistema (ver truncateTables.js).
+    await require("./truncateTables").truncateDirtyTables(db);
+
     // Dos roles fijos para armar actores de test con permisos a medida (ver
     // test/helpers/auth.js#createActor). Se cuelgan los permisos del USUARIO, no del rol, así
     // que estos roles quedan sin permisos propios y nunca hace falta tocarlos entre tests.
