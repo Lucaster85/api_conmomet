@@ -6,6 +6,7 @@ const { recordAudit } = require("../services/auditLogService");
 const { diffLines, isEmptyDiff } = require("../helpers/budgetAuditDiff");
 const { describeMaterialLine } = require("../helpers/budgetAuditDescribe");
 const { sumConsumedHoursByType, buildHourBuckets, getExcludedItemTypeIds, sumCountedHours } = require("../services/projectHoursService");
+const { buildVehicleUsage } = require("../services/vehicleUsageService");
 const { generateAdditionalCode, buildRubroHoursBreakdown, replaceProjectHourBudgets } = require("../services/projectFactory");
 const { generateBudgetNumber, duplicateBudget } = require("../services/budgetFactory");
 const { saveMaterialItems } = require("../services/budgetMaterialService");
@@ -175,6 +176,7 @@ async function loadDetail(id, user, transaction) {
   data.hour_buckets = canSeeBudget ? own.hour_buckets : own.hour_buckets.map(({ budgeted_hours, ...rest }) => rest);
   data.consumed_hours_own = own.consumed_hours_total;
   data.consumed_hours_manual_own = own.consumed_hours_manual_total;
+  data.vehicle_usage_own = (await buildVehicleUsage(project.id)).vehicle_usage_own;
   return data;
 }
 

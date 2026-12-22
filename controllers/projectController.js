@@ -7,6 +7,7 @@ const { applyPriceVisibility } = require("../helpers/budgetTotals");
 const { enrichLaborLines } = require("../helpers/laborUnits");
 const { getCurrentAdditionalBudget, syncAdditionalBudget } = require("../services/additionalBudgetService");
 const { sumConsumedHoursByType, buildHourBuckets } = require("../services/projectHoursService");
+const { buildVehicleUsage } = require("../services/vehicleUsageService");
 
 /**
  * PC del cliente de cada proyecto (FLOWS.md §87): `{ id, number, client_quote_number, files }` por project_id,
@@ -211,6 +212,9 @@ module.exports = {
           consumed_hours_own: spTotals.consumed_hours_total,
         };
       });
+
+      // Vehículos utilizados (FLOWS.md §118): fuera del gate de budgets_read, no es un dato del presupuesto.
+      Object.assign(pData, await buildVehicleUsage(project.id, childIds));
 
       // Costo real de mano de obra: TimeEntries aprobados × tarifa vigente del empleado
       const entries = await db.TimeEntry.findAll({
