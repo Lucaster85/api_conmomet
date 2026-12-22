@@ -3,6 +3,7 @@ const { Op } = require("sequelize");
 const db = require("../models");
 const { recordAudit } = require("../services/auditLogService");
 const { computeNetAmount, sumAdjustments, calculateMonthlyOvertimeAmount } = require("../helpers/payrollCalculations");
+const { prorateFixedSalary } = require("../helpers/terminationCalculations");
 const { uploadToR2 } = require("../helpers");
 const { deductibleAdvanceWhere } = require("../helpers/salaryAdvanceScope");
 const { findDueLoanInstallments } = require("../services/loanInstallmentDue");
@@ -20,6 +21,22 @@ const { discardDraftEntry, PayrollEntryDiscardError } = require("../services/pay
  * Rounds to 2 decimal places.
  */
 const r2 = (n) => Math.round(n * 100) / 100;
+
+/**
+ * Sueldo fijo que corresponde al período según la fecha de ingreso: entero si ya era empleado al
+ * inicio, y `sueldo mensual / 30 × días` desde el ingreso si entró a mitad de período (mismo
+ * criterio que los haberes de un egreso). El mensualizado se liquida en la 2ª quincena pero cobra
+ * el mes completo, así que su período arranca el día 1.
+ * @returns {{ salary: number, days: number|null }} `days` = null cuando no hay prorrateo
+ */
+function fixedSalaryForPeriod(emp, period, salary, equivalentMonthlySalary) {
+  const start = emp.pay_type === "monthly" ? `${period.end_date.slice(0, 8)}01` : period.start_date;
+  if (!emp.hire_date || emp.hire_date <= start) return { salary, days: null };
+  const prorated = prorateFixedSalary(equivalentMonthlySalary, emp.hire_date, period.end_date);
+  // En un mes de 31 días, ingresar el 2 da 30 días: es el sueldo entero.
+  if (prorated.amount >= salary) return { salary, days: null };
+  return { salary: prorated.amount, days: prorated.days };
+}
 
 /**
  * NEW ENGINE: Generate PayrollLines for an employee with EmployeeRates configured.
@@ -87,11 +104,13 @@ async function generateFlexibleLines(emp, period, timeEntries, holidays, vacatio
     // Sueldo base: los mensualizados cobran una sola vez al mes (second_half); los quincenales
     // fijos cobran en AMBAS quincenas, cada una con el sueldo fijo de su tarifa. Ya neteado
     // de los días de vacaciones y las horas de licencia médica que se pagan como líneas aparte.
-    if ((isBiweeklyFixed || period.type === "second_half") && monthlySalary > 0) {
-      const netSalary = r2(monthlySalary - vacationDeductionAmount - medicalLeaveDeductionAmount);
+    // Quien ingresó a mitad del período cobra solo los días desde su ingreso.
+    const { salary: periodSalary, days: hiredDays } = fixedSalaryForPeriod(emp, period, monthlySalary, equivalentMonthlySalary);
+    if ((isBiweeklyFixed || period.type === "second_half") && periodSalary > 0) {
+      const netSalary = r2(periodSalary - vacationDeductionAmount - medicalLeaveDeductionAmount);
       lines.push({
         concept_id: null,
-        label: "Sueldo base",
+        label: hiredDays === null ? "Sueldo base" : `Sueldo base (${hiredDays} ${hiredDays === 1 ? "día" : "días"} desde el ingreso)`,
         quantity: 1,
         rate: netSalary,
         subtotal: netSalary,
@@ -334,10 +353,17 @@ async function generateFlexibleLines(emp, period, timeEntries, holidays, vacatio
 
 
     // Holiday hours for non-worked holidays (feriado no trabajado)
-    // Check which holidays in the period were NOT worked by this employee
+    // Check which holidays in the period were NOT worked by this employee.
+    // No se pagan los anteriores al ingreso (todavía no era empleado) ni los que caen en un día de
+    // vacaciones: ese día ya está pago en la línea "Vacaciones", que cuenta días corridos.
     const workedDates = new Set(timeEntries.map(te => te.date));
+    const vacationDates = new Set(vacationAttendances.map(att => att.date));
     const periodHolidays = holidays.filter(h => h.date >= period.start_date && h.date <= period.end_date);
-    const nonWorkedHolidays = periodHolidays.filter(h => !workedDates.has(h.date));
+    const nonWorkedHolidays = periodHolidays.filter(h =>
+      !workedDates.has(h.date) &&
+      !vacationDates.has(h.date) &&
+      !(emp.hire_date && h.date < emp.hire_date)
+    );
 
     if (nonWorkedHolidays.length > 0) {
       // Use guild_hourly_rate from categoria if available; fallback to employee base hourly_rate
@@ -711,7 +737,7 @@ module.exports = {
       const entries = await db.PayrollEntry.findAll({
         where: { pay_period_id: period.id },
         include: [
-          { model: db.Employee, as: "employee", attributes: ["id", "name", "lastname", "dni", "hourly_rate", "pay_type", "monthly_salary", "position", "phone"] },
+          { model: db.Employee, as: "employee", attributes: ["id", "name", "lastname", "dni", "hourly_rate", "pay_type", "monthly_salary", "position", "phone", "hire_date"] },
           { model: db.PayrollLine, as: "lines", order: [["id", "ASC"]] },
           { model: db.PayrollAdjustment, as: "adjustments", order: [["id", "ASC"]] },
         ],
